@@ -616,6 +616,120 @@ fn backfill_rejected_dir_keeps_only_the_named_envelopes() {
     let _ = std::fs::remove_dir_all(&fresh);
 }
 
+// ---- Per-run outcome counters.
+
+fn event_lines(data_dir: &Path) -> Vec<Value> {
+    let directory = data_dir.join("adapter").join("claude-code").join("events");
+    let mut lines = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            for line in text.lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    lines.push(value);
+                }
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn each_hook_outcome_leaves_a_counter_line() {
+    let data_dir = temporary_directory("events");
+    let transcript = data_dir.join("t.jsonl");
+    write_transcript(&transcript);
+
+    // App closed: no discovery file.
+    assert!(hook(&data_dir, "prompt", &prompt_event(&transcript))
+        .status
+        .success());
+    let (port, _) = fake_api("200 OK", json!({ "context": "ctx" }));
+    write_runtime(&data_dir, port);
+    assert!(hook(&data_dir, "prompt", &prompt_event(&transcript))
+        .status
+        .success());
+    let (port, _) = fake_api("200 OK", json!({}));
+    write_runtime(&data_dir, port);
+    assert!(hook(&data_dir, "prompt", &prompt_event(&transcript))
+        .status
+        .success());
+    let (port, _) = fake_api("202 Accepted", json!({ "capture_id": "c" }));
+    write_runtime(&data_dir, port);
+    let stop = json!({ "session_id": "sess-1", "transcript_path": transcript,
+        "cwd": "C:/proj", "hook_event_name": "Stop", "stop_hook_active": false });
+    assert!(hook(&data_dir, "stop", &stop).status.success());
+
+    let lines = event_lines(&data_dir);
+    let outcomes: Vec<&str> = lines
+        .iter()
+        .map(|line| line["o"].as_str().unwrap_or_default())
+        .collect();
+    for expected in ["app_closed", "injected", "empty", "sent"] {
+        assert!(
+            outcomes.contains(&expected),
+            "missing {expected}: {outcomes:?}"
+        );
+    }
+    assert!(lines.iter().all(|line| line["h"].is_string()));
+    assert!(lines.iter().all(|line| line.to_string().len() < 200));
+    assert!(lines
+        .iter()
+        .filter(|line| line["h"] == "prompt")
+        .all(|line| line["ms"].is_number()));
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn an_unwritable_events_file_never_breaks_the_hook() {
+    let data_dir = temporary_directory("events-locked");
+    let transcript = data_dir.join("t.jsonl");
+    write_transcript(&transcript);
+    assert!(hook(&data_dir, "prompt", &prompt_event(&transcript))
+        .status
+        .success());
+    let directory = data_dir.join("adapter").join("claude-code").join("events");
+    let day_file = std::fs::read_dir(&directory)
+        .expect("events")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .next()
+        .expect("day file");
+    std::fs::remove_file(&day_file).expect("remove");
+    std::fs::create_dir(&day_file).expect("blocking directory");
+
+    let output = hook(&data_dir, "prompt", &prompt_event(&transcript));
+    assert!(output.status.success(), "the hook still exits 0");
+    assert!(output.stdout.is_empty());
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn stop_prunes_event_files_older_than_thirty_days() {
+    let data_dir = temporary_directory("events-prune");
+    let transcript = data_dir.join("t.jsonl");
+    write_transcript(&transcript);
+    let directory = data_dir.join("adapter").join("claude-code").join("events");
+    std::fs::create_dir_all(&directory).expect("events");
+    let old = directory.join("2020-01-01.jsonl");
+    std::fs::write(&old, "{}\n").expect("old");
+    let idle = SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .expect("open")
+        .set_modified(idle)
+        .expect("mtime");
+
+    let stop = json!({ "session_id": "sess-1", "transcript_path": transcript,
+        "cwd": "C:/proj", "hook_event_name": "Stop", "stop_hook_active": false });
+    assert!(hook(&data_dir, "stop", &stop).status.success());
+    assert!(!old.exists(), "a file older than 30 days is removed");
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 // ---- Sessions whose cwd is not a repository (OpenBot agents edit other repos by absolute path).
 
 fn git(directory: &Path, args: &[&str]) -> bool {

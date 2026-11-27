@@ -19,16 +19,50 @@ const MAX_FILES: usize = 8;
 /// Folders resolved for the root, inside the same time budget.
 const MAX_ROOT_LOOKUPS: usize = 16;
 
+/// What one `prompt` hook did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PromptReport {
+    /// The line to print (the context block), when there is one.
+    pub line: Option<String>,
+    /// Where the run ended, for the outcome counter.
+    pub outcome: PromptOutcome,
+}
+
+/// Vocabulary of the prompt outcome counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOutcome {
+    /// A context block was injected.
+    Injected,
+    /// The app answered, but there was nothing to inject.
+    Empty,
+    /// No discovery file, or the app is not listening.
+    AppClosed,
+}
+
+impl PromptOutcome {
+    /// The literal written by the outcome counter.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Injected => "injected",
+            Self::Empty => "empty",
+            Self::AppClosed => "app_closed",
+        }
+    }
+}
+
 /// Hook output line for the `UserPromptSubmit` event, or `None` when there is
 /// nothing to inject (app closed, no context). `Err` carries a sanitized reason.
-pub fn execute(event: &Value, runtime_dir: &Path) -> Result<Option<String>, &'static str> {
+pub fn execute(event: &Value, runtime_dir: &Path) -> Result<PromptReport, &'static str> {
     let (Some(cwd), Some(session_id)) = (event["cwd"].as_str(), event["session_id"].as_str())
     else {
         return Err("invalid input");
     };
     let deadline = Instant::now() + CONTEXT_TIMEOUT;
     let Some((port, token)) = endpoint(runtime_dir) else {
-        return Ok(None);
+        return Ok(PromptReport {
+            line: None,
+            outcome: PromptOutcome::AppClosed,
+        });
     };
 
     let recent = event["transcript_path"]
@@ -67,7 +101,12 @@ pub fn execute(event: &Value, runtime_dir: &Path) -> Result<Option<String>, &'st
     {
         Ok(response) => response,
         // A stale discovery file means the app is closed.
-        Err(error) if error.is_connect() => return Ok(None),
+        Err(error) if error.is_connect() => {
+            return Ok(PromptReport {
+                line: None,
+                outcome: PromptOutcome::AppClosed,
+            })
+        }
         Err(error) if error.is_timeout() => return Err("timeout"),
         Err(_) => return Err("request failed"),
     };
@@ -81,13 +120,21 @@ pub fn execute(event: &Value, runtime_dir: &Path) -> Result<Option<String>, &'st
         .as_str()
         .filter(|context| !context.trim().is_empty())
         .map(str::to_string);
-    Ok(context.map(|context| {
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": context,
-            }
-        })
-        .to_string()
-    }))
+    let outcome = if context.is_some() {
+        PromptOutcome::Injected
+    } else {
+        PromptOutcome::Empty
+    };
+    Ok(PromptReport {
+        line: context.map(|context| {
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": context,
+                }
+            })
+            .to_string()
+        }),
+        outcome,
+    })
 }

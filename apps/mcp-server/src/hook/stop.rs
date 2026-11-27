@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use super::deliver::{Outcome, Sender};
 use super::envelope::{build_envelope, now_rfc3339};
+use super::events;
 use super::root::Roots;
 use super::transcript::{scan, Turn};
 use super::worktree::Worktrees;
@@ -82,7 +83,8 @@ pub struct Report {
 }
 
 /// Handles a `Stop` event, or a `SessionEnd` one when `flush`. `Err` carries a sanitized reason.
-pub fn execute(event: &Value, paths: &AppPaths, flush: bool) -> Result<(), &'static str> {
+pub fn execute(event: &Value, paths: &AppPaths, flush: bool) -> Result<Report, &'static str> {
+    events::prune(&paths.data_dir, events::RETENTION);
     let (Some(cwd), Some(session_id), Some(transcript)) = (
         event["cwd"].as_str(),
         event["session_id"].as_str(),
@@ -100,6 +102,9 @@ pub fn execute(event: &Value, paths: &AppPaths, flush: bool) -> Result<(), &'sta
         report = Report {
             sent: report.sent + next.sent,
             queued: report.queued + next.queued,
+            skipped: report.skipped + next.skipped,
+            refused: report.refused + next.refused,
+            rejected: next.rejected.or(report.rejected),
             ..next
         };
     }
@@ -109,7 +114,7 @@ pub fn execute(event: &Value, paths: &AppPaths, flush: bool) -> Result<(), &'sta
             report.sent, report.queued, report.refused
         );
     }
-    Ok(())
+    Ok(report)
 }
 
 /// A turn that opens a capture plus the trivial turns folded into it.
