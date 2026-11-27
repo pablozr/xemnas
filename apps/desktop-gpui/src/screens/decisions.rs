@@ -17,9 +17,11 @@ use crate::ui::{
         status_pill, toast, track_hover, word_wrapped, READING_WIDTH, TOAST_DURATION,
     },
     popup::{reap, Popup},
+    scene::garden::{Garden, Lantern},
+    scene::{scene_canvas, scene_time},
     search_field::{SearchChanged, SearchField},
     theme::{text_style, Theme},
-    tokens::{ControlSize, SpacingScale, TypeScale},
+    tokens::{SpacingScale, TypeScale},
     tooltip::tooltip,
 };
 
@@ -39,7 +41,7 @@ use gpui::{
     deferred, div, list, px, AnyElement, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     ListAlignment, ListState, Render, Role, Subscription, Window,
 };
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 /// What the Decisions screen reads: decisions with their sources and
 /// relations, and the map, for the parts of the project.
@@ -55,6 +57,10 @@ impl<T> DecisionsStores for T where
 
 /// Decisions loaded per page of the index.
 const PAGE: usize = 50;
+/// Room one index row takes, for the garden to know what the list leaves.
+const ROW_HEIGHT: f32 = 84.0;
+/// Room a month heading takes, in the same estimate.
+const MONTH_HEIGHT: f32 = 40.0;
 
 struct Backend<S> {
     decisions: Decisions<S>,
@@ -959,8 +965,13 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             .clone();
         let key_action = action.clone();
         let primary = matches!(action, Action::Revise | Action::SaveExport(_));
+        // A section with a single item shows open without a chevron (`§5`).
         let disclosure = if let Action::Context(index) = action {
-            Some(self.contexts[index])
+            let single = self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| context_sections(detail)[index].1.len() == 1);
+            Some((self.contexts[index], single))
         } else {
             None
         };
@@ -1051,17 +1062,20 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                     t.colors.text_muted(),
                 ))
             })
-            .when(disclosure.is_some(), |button| {
-                button.w_full().child(div().flex_1()).child(icon(
-                    if disclosure.unwrap_or(false) {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                    12.0,
-                    t.colors.text_muted(),
-                ))
-            })
+            .when_some(
+                disclosure.filter(|(_, single)| !single),
+                |button, (open, _)| {
+                    button.w_full().child(div().flex_1()).child(icon(
+                        if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        12.0,
+                        t.colors.text_muted(),
+                    ))
+                },
+            )
             .into_any_element()
     }
     fn index(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1072,7 +1086,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
         } else {
             self.rows.len()
         };
-        let filter = self.button(
+        let filter = self.filter_chip(
             "decision-filter".into(),
             if searching {
                 text::filter_all_searching().into()
@@ -1085,6 +1099,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             },
             Action::Filter,
             self.all_statuses && self.part.is_none(),
+            IconName::Filter,
             cx,
         );
         let part_filter = self.part_filter(cx);
@@ -1124,6 +1139,11 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             cx.processor(|this, ix: usize, _, cx| this.index_item(ix, cx)),
         )
         .size_full();
+        let garden = if self.rows.is_empty() {
+            None
+        } else {
+            self.garden()
+        };
         div()
             .w(px(if compact { 248.0 } else { 296.0 }))
             .flex_none()
@@ -1150,14 +1170,19 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                             .child(count_chip(&t, count.to_string())),
                     )
                     .when(self.editor.is_none() && self.preview.is_none(), |header| {
-                        header.child(self.search.clone()).child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(SpacingScale::S1))
-                                .child(filter)
-                                .children(part_filter),
-                        )
+                        // The two filters read as chips above the search,
+                        // not as items of the index (`spec-lote2.md` §5).
+                        header
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(SpacingScale::S1))
+                                    .child(filter)
+                                    .children(part_filter),
+                            )
+                            .child(self.search.clone())
                     })
                     .when(self.editor.is_some() || self.preview.is_some(), |header| {
                         header.child(
@@ -1173,10 +1198,25 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                     .relative()
                     .flex_1()
                     .min_h(px(0.0))
+                    // The list takes only what its rows need, so the garden
+                    // gets the room it leaves (`spec-lote2.md` §3.2).
+                    .max_h(px(self.index_estimate()))
                     .pb(px(SpacingScale::S3))
                     .child(rows)
                     .child(scroll_thumb(&t, &self.index_list, &self.index_scroll)),
             )
+            .children(garden.map(|garden| {
+                let scene =
+                    scene_canvas(Rc::new(garden), scene_time(cx.entity_id(), cx)).size_full();
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .px(px(SpacingScale::S2))
+                    .pb(px(SpacingScale::S2))
+                    .flex()
+                    .flex_col()
+                    .child(scene)
+            }))
             .child(
                 text_style(div(), TypeScale::META)
                     .flex_none()
@@ -1197,9 +1237,111 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             )
             .into_any_element()
     }
-    /// The filter by part: a menu trigger ("Todas as partes", or the chosen
-    /// part with its count), the clear control while a part is chosen, and
-    /// the menu under them. Hidden until the parts are read.
+    /// The garden of the index: the confirmed decisions, newest first, with
+    /// the open one lit (`spec-lote2.md` §4.4).
+    fn garden(&self) -> Option<Garden> {
+        let mut rows: Vec<&DecisionSummary> = self
+            .rows
+            .iter()
+            .filter(|row| row.status == DecisionStatus::Accepted)
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        rows.sort_by(|a, b| b.confirmed_at.cmp(&a.confirmed_at));
+        Some(Garden::new(
+            rows.into_iter()
+                .map(|row| Lantern {
+                    version: row.version,
+                    open: self.selected.as_deref() == Some(row.decision_id.as_str()),
+                })
+                .collect(),
+        ))
+    }
+
+    /// The room the index rows need, so the list leaves the rest to the
+    /// garden instead of filling the column.
+    fn index_estimate(&self) -> f32 {
+        let mut month = "";
+        let mut months = 0usize;
+        for row in &self.rows {
+            let key = row.confirmed_at.get(..7).unwrap_or("");
+            if key != month || row.confirmed_at.is_empty() {
+                month = key;
+                months += 1;
+            }
+        }
+        self.rows.len() as f32 * ROW_HEIGHT + months as f32 * MONTH_HEIGHT
+    }
+
+    /// A filter chip of the index: 24 px high over a light glass fill, so the
+    /// filters read as chips and not as items of the list (`§5`).
+    fn filter_chip(
+        &mut self,
+        id: String,
+        label: String,
+        action: Action,
+        selected: bool,
+        glyph: IconName,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = Theme::current(cx);
+        let focus = self
+            .focus
+            .entry(id.clone())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
+        let key_action = action.clone();
+        let menu = matches!(action, Action::PartMenu);
+        let foreground = if selected {
+            t.colors.text_primary()
+        } else {
+            t.colors.text_secondary()
+        };
+        let fill = if selected {
+            t.colors.selection()
+        } else {
+            t.colors.glass_fill_low()
+        };
+        text_style(div(), TypeScale::META)
+            .id(id)
+            .h(px(24.0))
+            .max_w(px(184.0))
+            .px(px(SpacingScale::S2))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(t.radius.control())
+            .bg(fill)
+            .hover(move |style| style.bg(t.colors.glass_fill_medium()))
+            .text_color(foreground)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_selected(selected)
+            .focus_visible(focus_ring(&t))
+            .cursor_pointer()
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.act(key_action.clone(), window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(icon(glyph, 12.0, foreground))
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+            .when(menu, |chip| {
+                chip.child(icon(IconName::ChevronDown, 12.0, t.colors.text_muted()))
+            })
+            .into_any_element()
+    }
+
+    /// The filter by part: a chip ("Todas as partes", or the chosen part with
+    /// its count), the clear control while a part is chosen, and the menu
+    /// under them. Hidden until the parts are read.
     fn part_filter(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let parts = self.parts.clone()?;
         let t = Theme::current(cx);
@@ -1208,11 +1350,12 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             Some(part) => format!("{} · {}", part.name, part.decisions),
             None => text::all_parts().to_owned(),
         };
-        let trigger = self.button(
+        let trigger = self.filter_chip(
             "decision-part".into(),
             label,
             Action::PartMenu,
             active.is_some(),
+            IconName::Component,
             cx,
         );
         let clear = active.as_ref().map(|part| {
@@ -1349,9 +1492,10 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             deferred(
                 div()
                     .absolute()
-                    .top(px(ControlSize::MD + SpacingScale::S1))
+                    .top(px(24.0 + SpacingScale::S1))
                     .left_0()
                     .right_0()
+                    .min_w(px(240.0))
                     .child(menu),
             )
             .with_priority(1)
@@ -1762,15 +1906,8 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             .border_t_1()
             .border_color(t.colors.hairline_divider())
             .pt(px(SpacingScale::S5));
-        for (index, (label, items)) in [
-            (text::label_scope(), &detail.scope),
-            (text::label_assumptions(), &detail.assumptions),
-            (text::label_consequences(), &detail.consequences),
-            (text::label_reconsider_when(), &detail.reconsider_when),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, (label, items)) in context_sections(&detail).into_iter().enumerate() {
+            let single = items.len() == 1;
             let mut section = div()
                 .w_full()
                 .flex()
@@ -1783,7 +1920,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                     false,
                     cx,
                 ));
-            if self.contexts[index] {
+            if single || self.contexts[index] {
                 if items.is_empty() {
                     section = section.child(
                         text_style(div(), TypeScale::BODY_SMALL)
@@ -2469,6 +2606,16 @@ fn month_label(value: &str) -> String {
         }
         Err(_) => text::date_unregistered().into(),
     }
+}
+
+/// The four sections of the context accordion, in order.
+fn context_sections(detail: &DecisionDetail) -> [(&'static str, &[String]); 4] {
+    [
+        (text::label_scope(), &detail.scope),
+        (text::label_assumptions(), &detail.assumptions),
+        (text::label_consequences(), &detail.consequences),
+        (text::label_reconsider_when(), &detail.reconsider_when),
+    ]
 }
 
 /// How a relation reads from the open decision.

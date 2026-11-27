@@ -11,6 +11,7 @@
 //! cell outside the grid or inside a fade band is dropped, and the fade never
 //! touches an object's cell.
 
+pub mod garden;
 pub mod river;
 pub mod sky;
 

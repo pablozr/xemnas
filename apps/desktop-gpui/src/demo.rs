@@ -88,7 +88,12 @@ pub(crate) fn store() -> Result<SqliteStore, Box<dyn std::error::Error>> {
         for (index, (question, choice, rationale, source)) in samples.iter().take(count).enumerate()
         {
             let capture = format!("{project}-capture-{index}");
-            let timestamp = format!("2026-09-29T{:02}:00:00Z", 15 - index);
+            // Demo stamps spread over the last month, so the index reads as
+            // lived-in instead of one flat afternoon (`spec-lote2.md` §5).
+            let hours_ago = [2, 26, 72, 216, 720];
+            let timestamp = (chrono::Utc::now() - chrono::Duration::hours(hours_ago[index]))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
             let artifacts = [
                 (
                     "source",
