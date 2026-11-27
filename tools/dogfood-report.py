@@ -26,12 +26,22 @@ counts and codes are read from the outbox; a rejected diagnostic may also carry
 enters the document). The quarantine (`unregistered/`) adds
 "Aguardando registro: <folder name> (N)" per root. Percentiles use the same nearest-rank rule
 (index = round((n - 1) * p)). Days are local-time days; the database stores UTC.
+
+Session coverage compares, per local day, the Claude Code transcripts modified
+that day (`~/.claude/projects/**/*.jsonl`, without `subagents/`) with the hook
+checkpoints modified that day (`adapter/claude-code/*.json`) and the sessions
+with an injection (`context_injections.session_id`). A day with sessions and no
+capture stays in the table with 0%. The alarm line below the table appears when
+the `install-hooks --check` equivalent fails, when an installed binary is more
+than 7 days older than the last `apps/` commit, or when a day has coverage
+below 50%. Only counts enter the document, never a path or a session id.
 """
 
 import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime
@@ -46,7 +56,10 @@ HEADER = [
     "Dia", "Capturas", "Candidatos", "Confirmados", "Descartados", "Ruído",
     "Auto", "Desfeitos", "Latência p50/p95", "Revisão p50/p95",
     "Injeções", "Tokens", "Omitidos", "MCP", "MCP respondidas", "Rejeitadas", "Perdas",
+    "Sessões", "Vistas", "Cobertura",
 ]
+
+HOOKS = (("UserPromptSubmit", "prompt"), ("Stop", "stop"), ("SessionEnd", "session-end"))
 
 
 def default_db():
@@ -171,6 +184,123 @@ def count_rejected(outbox, tz, days):
             days[day]["rejected"] += 1
 
 
+def mtime_day(path, tz):
+    """Local date of a file's modification time, or None."""
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz).date().isoformat()
+    except OSError:
+        return None
+
+
+def transcript_days(projects, tz, days):
+    """Counts the Claude Code transcripts modified per day, without `subagents/`."""
+    if projects is None or not Path(projects).is_dir():
+        return
+    for path in Path(projects).rglob("*.jsonl"):
+        if "subagents" in path.parts:
+            continue
+        day = mtime_day(path, tz)
+        if day:
+            days[day]["sessions"] += 1
+
+
+def checkpoint_days(checkpoints, tz, days):
+    """Counts the hook checkpoints modified per day."""
+    if checkpoints is None or not Path(checkpoints).is_dir():
+        return
+    for path in Path(checkpoints).glob("*.json"):
+        day = mtime_day(path, tz)
+        if day:
+            days[day]["hook_sessions"] += 1
+
+
+def coverage_cells(showing, data):
+    """`Sessões`, `Vistas` and `Cobertura` for one day (dashes without inputs)."""
+    if not showing:
+        return [DASH, DASH, DASH]
+    sessions = data["sessions"]
+    hooked = data["hook_sessions"]
+    coverage = f"{hooked / sessions:.0%}" if sessions else DASH
+    return [sessions, hooked, coverage]
+
+
+def executable_of(command):
+    """The executable path of a hook command, quoted or not."""
+    text = command.strip()
+    if text.startswith('"'):
+        return text[1:].split('"', 1)[0]
+    return text.split(" ", 1)[0]
+
+
+def hooks_installed(settings):
+    """The Python twin of `xemnas-mcp install-hooks --check`, counts only."""
+    data = read_json(Path(settings)) if settings is not None else {}
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for event, subcommand in HOOKS:
+        groups = hooks.get(event)
+        commands = []
+        if isinstance(groups, list):
+            for group in groups:
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                    commands.extend(
+                        entry.get("command")
+                        for entry in group["hooks"]
+                        if isinstance(entry, dict)
+                    )
+        found = [command for command in commands
+                 if isinstance(command, str) and "xemnas-mcp" in command
+                 and f"hook {subcommand}" in command]
+        if not found or not Path(executable_of(found[0])).is_file():
+            return False
+    return True
+
+
+def last_apps_commit(repo):
+    """Unix seconds of the last commit touching `apps/`, or None."""
+    if repo is None:
+        return None
+    try:
+        output = subprocess.check_output(
+            ["git", "-C", str(repo), "log", "-1", "--format=%ct", "--", "apps"],
+            text=True, stderr=subprocess.DEVNULL)
+        return int(output.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def stale_binaries(install_dir, repo):
+    """Whether an installed binary is over 7 days older than the last apps/ commit."""
+    if install_dir is None:
+        return False
+    stamp = last_apps_commit(repo)
+    if stamp is None:
+        return False
+    for name in ("xemnas.exe", "xemnas-mcp.exe"):
+        try:
+            modified = (Path(install_dir) / name).stat().st_mtime
+        except OSError:
+            continue
+        if stamp - modified > 7 * 86_400:
+            return True
+    return False
+
+
+def alarm_lines(days, settings, install_dir, repo):
+    """Alarm sentences (counts only); empty when everything is fine."""
+    found = []
+    if settings is not None and not hooks_installed(settings):
+        found.append("hooks do xemnas ausentes ou apontando para um executável inexistente")
+    if stale_binaries(install_dir, repo):
+        found.append("binários instalados há mais de 7 dias que o último commit de apps/")
+    low = [day for day, data in days.items()
+           if data["sessions"] and data["hook_sessions"] < data["sessions"] * 0.5]
+    if low:
+        found.append(f"{len(low)} dia(s) com cobertura abaixo de 50%")
+    return found
+
+
 def oldest_pending(files, tz):
     """Local date of the oldest pending capture: `observed_at`, else the file mtime."""
     dates = []
@@ -220,10 +350,15 @@ def quarantine_text(outbox):
     return " Aguardando registro: " + ", ".join(f"{name} ({n})" for name, n in ranked) + "."
 
 
-def render(db, tz, now, outbox=None):
+def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
+           settings=None, install_dir=None, repo=None):
     days, lists = collect(db, tz)
     if outbox is not None:
         count_rejected(outbox, tz, days)
+    showing_coverage = projects is not None or checkpoints is not None
+    if showing_coverage:
+        transcript_days(projects, tz, days)
+        checkpoint_days(checkpoints, tz, days)
     has_mcp = has_table(db, "agent_queries")
     # A day exists only when something happened in it.
     active = sorted(day for day, data in days.items() if any(data.values()))
@@ -234,13 +369,14 @@ def render(db, tz, now, outbox=None):
         data, series = days[day], lists[day]
         decided = data["accepted"] + data["dismissed"]
         noise = f"{data['dismissed'] / decided:.0%}" if decided else DASH
-        rows.append([
+        row = [
             day, data["captures"], data["created"], data["accepted"], data["dismissed"], noise,
             data["auto"], data["undone"], spread(series["latency"]), spread(series["review"]),
             data["injections"], data["tokens"], data["omitted"],
             data["mcp"] if has_mcp else DASH, data["mcp_answered"] if has_mcp else DASH,
             data["rejected"], data["lost"],
-        ])
+        ]
+        rows.append(row + coverage_cells(showing_coverage, data))
         for key, value in data.items():
             totals[key] += value
         all_latency += series["latency"]
@@ -255,6 +391,7 @@ def render(db, tz, now, outbox=None):
         totals["omitted"], totals["mcp"] if has_mcp else DASH,
         totals["mcp_answered"] if has_mcp else DASH, totals["rejected"], totals["lost"],
     ]
+    total_row += coverage_cells(showing_coverage, totals)
     lines = [START, "", "| " + " | ".join(HEADER) + " |", "|" + " --- |" * len(HEADER)]
     for row in rows + ([total_row] if rows else []):
         lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
@@ -263,8 +400,19 @@ def render(db, tz, now, outbox=None):
     summary = outbox_line(outbox, tz) if outbox is not None else None
     if summary:
         lines += ["", summary]
+    alarms = alarm_lines(days, settings, install_dir, repo)
+    if alarms:
+        lines += ["", "**Alarme:** " + "; ".join(alarms) + "."]
     lines += ["", f"Atualizado em {now.strftime('%Y-%m-%d %H:%M')} (hora local).", "", END]
     return "\n".join(lines)
+
+
+def settings_path(home):
+    """Claude Code settings: `CLAUDE_CONFIG_DIR`, else `~/.claude/settings.json`."""
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    if config:
+        return Path(config) / "settings.json"
+    return Path(home) / ".claude" / "settings.json"
 
 
 def open_readonly(path):
@@ -291,6 +439,11 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--doc", type=Path, default=DEFAULT_DOC)
     parser.add_argument("--outbox", type=Path, default=None)
+    parser.add_argument("--claude-projects", type=Path, default=None)
+    parser.add_argument("--checkpoints", type=Path, default=None)
+    parser.add_argument("--settings", type=Path, default=None)
+    parser.add_argument("--install-dir", type=Path, default=None)
+    parser.add_argument("--repo", type=Path, default=None)
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -307,11 +460,19 @@ def main(argv=None):
             return 2
 
     outbox = args.outbox or db_path.parent.parent / "outbox"
+    home = Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
+    data_dir = db_path.parent.parent
+    projects = args.claude_projects or home / ".claude" / "projects"
+    checkpoints = args.checkpoints or data_dir / "adapter" / "claude-code"
+    settings = args.settings or settings_path(home)
+    install_dir = args.install_dir or home / ".xemnas" / "bin"
+    repo = args.repo or Path(__file__).resolve().parent.parent
     now = datetime.now().astimezone()
     try:
         db = open_readonly(db_path)
         try:
-            block = render(db, now.tzinfo, now, outbox)
+            block = render(db, now.tzinfo, now, outbox, projects, checkpoints,
+                           settings, install_dir, repo)
         finally:
             db.close()
     except sqlite3.Error as error:

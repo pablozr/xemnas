@@ -83,6 +83,16 @@ def rows_of(block):
 
 
 class DogfoodReportTests(unittest.TestCase):
+    def isolated_inputs(self, root):
+        """Empty coverage/alarm inputs, so main() never reads the real machine."""
+        return [
+            "--claude-projects", str(root / "no-projects"),
+            "--checkpoints", str(root / "no-checkpoints"),
+            "--settings", str(root / "settings.json"),
+            "--install-dir", str(root / "bin"),
+            "--repo", str(root),
+        ]
+
     def test_percentile_matches_diagnostics_rule(self):
         self.assertEqual(report.percentile([10, 20, 30, 40, 50], 0.5), 30)
         self.assertEqual(report.percentile([10, 20, 30, 40, 50], 0.95), 50)
@@ -180,7 +190,8 @@ class DogfoodReportTests(unittest.TestCase):
             doc = root / "log.md"
             doc.write_text(f"{report.START}\n{report.END}\n", encoding="utf-8")
             self.assertEqual(report.main(["--write", "--db", str(root / "state" / "app.db"),
-                                          "--doc", str(doc)]), 0)
+                                          "--doc", str(doc),
+                                          *self.isolated_inputs(root)]), 0)
             self.assertIn("Outbox agora: 2 pendentes", doc.read_text(encoding="utf-8"))
 
     def test_write_is_idempotent_and_keeps_line_endings(self):
@@ -190,7 +201,8 @@ class DogfoodReportTests(unittest.TestCase):
             doc = root / "log.md"
             doc.write_bytes(f"# T\r\n\r\n{report.START}\r\n{report.END}\r\n\r\nmanual\r\n"
                             .encode("utf-8"))
-            args = ["--write", "--db", str(root / "app.db"), "--doc", str(doc)]
+            args = ["--write", "--db", str(root / "app.db"), "--doc", str(doc),
+                    *self.isolated_inputs(root)]
             self.assertEqual(report.main(args), 0)
             once = doc.read_bytes()
             self.assertEqual(report.main(args), 0)
@@ -200,6 +212,84 @@ class DogfoodReportTests(unittest.TestCase):
             self.assertNotIn(b"\n", once.replace(b"\r\n", b""))
             self.assertFalse(once.startswith(b"\xef\xbb\xbf"))
             self.assertTrue(once.endswith(b"\r\n\r\nmanual\r\n"))
+
+    def test_a_day_with_sessions_and_no_capture_appears_with_zero_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = sqlite3.connect(root / "app.db")
+            db.executescript(SCHEMA)
+            db.commit()
+            projects = root / "projects"
+            transcript = projects / "C--x" / "a.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}", encoding="utf-8")
+            stamp = NOW.timestamp()
+            os.utime(transcript, (stamp, stamp))
+            subagent = projects / "C--x" / "subagents" / "ignored.jsonl"
+            subagent.parent.mkdir(parents=True)
+            subagent.write_text("{}", encoding="utf-8")
+            os.utime(subagent, (stamp, stamp))
+
+            block = report.render(db, TZ, NOW, projects=projects,
+                                  checkpoints=root / "checkpoints")
+            db.close()
+            rows = rows_of(block)
+            self.assertEqual([row[0].lstrip("| ") for row in rows], ["2026-10-07"])
+            self.assertEqual(rows[0][1], "0", "the day has no capture")
+            self.assertEqual([cell.rstrip(" |") for cell in rows[0][-3:]], ["1", "0", "0%"])
+            self.assertIn("**Alarme:**", block)
+            self.assertIn("1 dia(s) com cobertura abaixo de 50%", block)
+            self.assertNotIn("a.jsonl", block)
+            self.assertNotIn(str(root), block)
+
+    def test_full_coverage_is_quiet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = sqlite3.connect(root / "app.db")
+            db.executescript(SCHEMA)
+            db.commit()
+            projects = root / "projects"
+            transcript = projects / "C--x" / "a.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}", encoding="utf-8")
+            checkpoint = root / "checkpoints" / "a.json"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_text("{}", encoding="utf-8")
+            stamp = NOW.timestamp()
+            os.utime(transcript, (stamp, stamp))
+            os.utime(checkpoint, (stamp, stamp))
+
+            block = report.render(db, TZ, NOW, projects=projects, checkpoints=root / "checkpoints")
+            db.close()
+            self.assertEqual(
+                [cell.rstrip(" |") for cell in rows_of(block)[0][-3:]],
+                ["1", "1", "100%"],
+            )
+            self.assertNotIn("**Alarme:**", block)
+
+    def test_hooks_installed_needs_the_three_commands_and_the_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe = root / "xemnas-mcp.exe"
+            exe.write_bytes(b"x")
+
+            def settings_with(missing=None):
+                hooks = {}
+                for event, subcommand in report.HOOKS:
+                    if subcommand == missing:
+                        continue
+                    command = f"{exe.as_posix()} hook {subcommand}"
+                    hooks[event] = [
+                        {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+                    ]
+                path = root / "settings.json"
+                path.write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+                return path
+
+            self.assertTrue(report.hooks_installed(settings_with()))
+            self.assertFalse(report.hooks_installed(settings_with("stop")))
+            exe.unlink()
+            self.assertFalse(report.hooks_installed(settings_with()))
 
     def test_missing_db_or_markers_do_not_touch_the_doc(self):
         with tempfile.TemporaryDirectory() as directory:
