@@ -212,6 +212,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 52,
         sql: include_str!("migrations/0052_turn_triages.sql"),
     },
+    Migration {
+        version: 53,
+        sql: include_str!("migrations/0053_context_requests.sql"),
+    },
 ];
 
 /// Schema version this build migrates to: the last embedded migration.

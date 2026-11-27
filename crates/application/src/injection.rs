@@ -131,6 +131,56 @@ pub struct InjectionRecord {
     pub items: Vec<DeliveredItem>,
 }
 
+/// Why one context request ended the way it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// A block was computed (and sent, unless the mode is shadow).
+    Injected,
+    /// Nothing in the pack matched the task.
+    NoMatch,
+    /// Every candidate had already reached this session.
+    AllDelivered,
+    /// The project turned context injection off.
+    Disabled,
+    /// The directory is not a registered project.
+    Unregistered,
+}
+
+impl RequestOutcome {
+    /// Persisted literal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Injected => "injected",
+            Self::NoMatch => "no_match",
+            Self::AllDelivered => "all_delivered",
+            Self::Disabled => "disabled",
+            Self::Unregistered => "unregistered",
+        }
+    }
+}
+
+/// One context request, including the ones that did not inject; never holds
+/// prompt text, a file path or a session id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextRequestRecord {
+    /// RFC 3339 time.
+    pub created_at: String,
+    /// Project resolved, when the directory is registered.
+    pub project_id: Option<String>,
+    /// Why the request ended as it did.
+    pub outcome: RequestOutcome,
+    /// Items the pack considered before deduplication and budget.
+    pub considered: usize,
+    /// Items left out by the token budget.
+    pub omitted_budget: usize,
+    /// Items skipped because the session already received them.
+    pub omitted_delivered: usize,
+    /// Estimated tokens of the computed block (zero when none).
+    pub tokens: usize,
+    /// Elapsed milliseconds of the whole request.
+    pub ms: u64,
+}
+
 /// Persistence port for injection audit and per-session deduplication.
 pub trait InjectionStore {
     /// Items already delivered to `session_id` in `mode`.
@@ -142,6 +192,17 @@ pub trait InjectionStore {
 
     /// Records one delivered block.
     fn record_injection(&self, record: &InjectionRecord) -> Result<(), ContextError>;
+
+    /// Records the outcome of one context request. Stores that do not audit
+    /// requests keep the default no-op.
+    fn record_context_request(&self, _record: &ContextRequestRecord) -> Result<(), ContextError> {
+        Ok(())
+    }
+
+    /// Removes context request rows older than `days`; the startup calls it.
+    fn prune_context_requests(&self, _days: i64) -> Result<usize, ContextError> {
+        Ok(0)
+    }
 }
 
 /// Longest accepted agent session identifier.
@@ -250,6 +311,30 @@ where
         self
     }
 
+    /// Persists the outcome of one request; one row per call, never text.
+    #[allow(clippy::too_many_arguments)]
+    fn record_request(
+        &self,
+        started: std::time::Instant,
+        project_id: Option<&str>,
+        outcome: RequestOutcome,
+        considered: usize,
+        omitted_budget: usize,
+        omitted_delivered: usize,
+        tokens: usize,
+    ) -> Result<(), ContextError> {
+        self.store.record_context_request(&ContextRequestRecord {
+            created_at: now_rfc3339(),
+            project_id: project_id.map(str::to_string),
+            outcome,
+            considered,
+            omitted_budget,
+            omitted_delivered,
+            tokens,
+            ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
     /// Prepares the block for one turn; an unregistered directory or a prompt
     /// without searchable words yields an empty outcome, not an error.
     ///
@@ -261,6 +346,7 @@ where
         if session.is_empty() || session.chars().count() > MAX_SESSION_ID_CHARS {
             return Err(ContextError::InvalidRequest("sessão inválida".into()));
         }
+        let started = std::time::Instant::now();
         let edit = request.trigger == InjectionTrigger::Edit;
         // What the harness or another agent wrote gets no context and records
         // nothing; a wake is matched by the human's words, not by its envelope.
@@ -275,11 +361,13 @@ where
             }
         };
         if (edit && request.files.is_empty()) || (!edit && prompt.is_empty()) {
+            self.record_request(started, None, RequestOutcome::NoMatch, 0, 0, 0, 0)?;
             return Ok(InjectionOutcome::empty(ContextMode::Off));
         }
         let Some(project) = find_project_by_directory(&self.store, &request.canonical_path)
             .map_err(|error| ContextError::Storage(error.to_string()))?
         else {
+            self.record_request(started, None, RequestOutcome::Unregistered, 0, 0, 0, 0)?;
             return Ok(InjectionOutcome::empty(ContextMode::Off));
         };
         let settings = self.store.context_settings(&project.id)?;
@@ -287,6 +375,15 @@ where
             .as_ref()
             .map_or(ContextMode::Off, |settings| settings.mode);
         let Some(delivery) = mode.delivery() else {
+            self.record_request(
+                started,
+                Some(&project.id),
+                RequestOutcome::Disabled,
+                0,
+                0,
+                0,
+                0,
+            )?;
             return Ok(InjectionOutcome::empty(mode));
         };
         let budget = settings
@@ -359,9 +456,56 @@ where
             .store
             .observation_corrections(session, &project.id, delivery)
             .map_err(|error| ContextError::Storage(error.to_string()))?;
+        let considered =
+            pack.decisions.len() + pack.claims.len() + pack.observations.len() + corrections.len();
+        let omitted_delivered = pack
+            .decisions
+            .iter()
+            .filter(|decision| delivered.contains(&decision_item(decision)))
+            .count()
+            + pack
+                .claims
+                .iter()
+                .filter(|claim| delivered.contains(&claim_item(claim)))
+                .count()
+            + pack
+                .observations
+                .iter()
+                .filter(|item| observed.contains(&observation_delivery(&item.record)))
+                .count();
+        let all_delivered = considered > 0
+            && pack
+                .decisions
+                .iter()
+                .all(|decision| delivered.contains(&decision_item(decision)))
+            && pack
+                .claims
+                .iter()
+                .all(|claim| delivered.contains(&claim_item(claim)))
+            && pack
+                .observations
+                .iter()
+                .all(|item| observed.contains(&observation_delivery(&item.record)));
         let Some(block) =
             render_session_compact(&pack, budget, &delivered, &observed, &corrections)
         else {
+            let outcome = if all_delivered {
+                RequestOutcome::AllDelivered
+            } else {
+                RequestOutcome::NoMatch
+            };
+            // Nothing was sent: every considered item the session had not
+            // received was left out by the budget (including the frame).
+            let omitted_budget = pack.omitted + considered.saturating_sub(omitted_delivered);
+            self.record_request(
+                started,
+                Some(&project.id),
+                outcome,
+                considered,
+                omitted_budget,
+                omitted_delivered,
+                0,
+            )?;
             return Ok(InjectionOutcome::empty(mode));
         };
         if (!block.observations.is_empty() || !block.observation_corrections.is_empty())
@@ -376,18 +520,37 @@ where
                 )
                 .map_err(|error| ContextError::Storage(error.to_string()))?
         {
+            self.record_request(
+                started,
+                Some(&project.id),
+                RequestOutcome::AllDelivered,
+                considered,
+                block.omitted,
+                omitted_delivered,
+                0,
+            )?;
             return Ok(InjectionOutcome::empty(mode));
         }
+        let project_id = project.id.clone();
         self.store.record_injection(&InjectionRecord {
             injection_id: uuid::Uuid::now_v7().to_string(),
             session_id: session.to_string(),
-            project_id: project.id,
+            project_id,
             mode: delivery,
             tokens: block.tokens,
             omitted: block.omitted,
             created_at: now_rfc3339(),
             items: block.items.clone(),
         })?;
+        self.record_request(
+            started,
+            Some(&project.id),
+            RequestOutcome::Injected,
+            considered,
+            block.omitted,
+            omitted_delivered,
+            block.tokens,
+        )?;
         Ok(InjectionOutcome {
             mode,
             tokens: block.tokens,
@@ -651,12 +814,7 @@ fn render_session_compact(
     }
     for item in &pack.observations {
         let record = &item.record;
-        let delivery = crate::observations::DeliveredObservation {
-            observation_id: record.observation_id.clone(),
-            version: record.version,
-            source_id: record.provenance.source_id.clone(),
-            project_id: record.project_id.clone(),
-        };
+        let delivery = observation_delivery(record);
         if observed.contains(&delivery) {
             continue;
         }
@@ -707,6 +865,18 @@ fn correction_label(correction: &crate::observations::ObservationCorrection) -> 
         "revalidada; mesma versão descritiva"
     } else {
         "invalidada"
+    }
+}
+
+/// Delivery identity of an observation record, as the audit stores it.
+fn observation_delivery(
+    record: &crate::observations::ObservationRecord,
+) -> crate::observations::DeliveredObservation {
+    crate::observations::DeliveredObservation {
+        observation_id: record.observation_id.clone(),
+        version: record.version,
+        source_id: record.provenance.source_id.clone(),
+        project_id: record.project_id.clone(),
     }
 }
 
