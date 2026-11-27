@@ -832,6 +832,38 @@ fn slow_use_case_times_out_with_gateway_timeout() {
 }
 
 #[test]
+fn the_resident_show_route_calls_the_service_and_requires_the_token() {
+    let root = temporary_directory("app-show");
+    let store = SqliteStore::open(root.join("app.db")).expect("open store");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let api: Arc<dyn CaptureApi> = Arc::new(CaptureIngest::new(store.clone()));
+    let mut config = ApiServerConfig::new(api, root.clone());
+    let counter = calls.clone();
+    config.services.show = Some(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let server = ApiServer::start(config).expect("start local api");
+
+    let (status, body) = post(
+        &server,
+        "/v1/app/show",
+        Some(server.token()),
+        None,
+        None,
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).expect("json")["shown"],
+        json!(true)
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let (status, _) = post(&server, "/v1/app/show", None, None, None, b"");
+    assert_eq!(status, 401);
+}
+
+#[test]
 fn health_capabilities_and_receipt_lookup_shapes() {
     let root = temporary_directory("shapes");
     let store = SqliteStore::open(root.join("app.db")).expect("open store");

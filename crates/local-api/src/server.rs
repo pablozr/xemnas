@@ -69,6 +69,9 @@ struct AppState {
     config: ApiConfig,
 }
 
+/// Asks the resident process to show its window (ADR-0019).
+pub type ShowWindow = Arc<dyn Fn() + Send + Sync>;
+
 /// Use cases whose routes exist only when they are set.
 #[derive(Clone, Default)]
 pub struct OptionalServices {
@@ -76,6 +79,8 @@ pub struct OptionalServices {
     pub context: Option<Arc<dyn ContextApi>>,
     /// Read-only agent access: `POST /v1/agent/decision` and `/v1/agent/search`.
     pub agent: Option<Arc<dyn AgentApi>>,
+    /// Shows the window of a resident process: `POST /v1/app/show`.
+    pub show: Option<ShowWindow>,
 }
 
 /// Builds the router with the capture endpoints only.
@@ -102,6 +107,9 @@ pub fn router_with_services(
             .route("/v1/agent/decision", post(agent_decision))
             .route("/v1/agent/search", post(agent_search))
             .route("/v1/agent/file", post(agent_file));
+    }
+    if services.show.is_some() {
+        routes = routes.route("/v1/app/show", post(show_app));
     }
     let state = AppState {
         api,
@@ -345,7 +353,19 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         "max_body_bytes": state.config.max_body_bytes,
         "context": state.services.context.is_some(),
         "agent": state.services.agent.is_some(),
+        "app_show": state.services.show.is_some(),
     }))
+}
+
+/// Asks the resident process to show its window; a second launch uses it.
+async fn show_app(State(state): State<AppState>) -> Json<Value> {
+    let shown = if let Some(show) = &state.services.show {
+        show();
+        true
+    } else {
+        false
+    };
+    Json(json!({ "shown": shown }))
 }
 
 /// Most files one `POST /v1/context` may name.
