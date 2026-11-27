@@ -12,6 +12,7 @@
 //! touches an object's cell.
 
 pub mod river;
+pub mod sky;
 
 use std::rc::Rc;
 
