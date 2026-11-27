@@ -23,7 +23,10 @@
     powershell -NoProfile -File tools\install-local.ps1
 #>
 [CmdletBinding()]
-param()
+param(
+    # Writes the logon entry of the resident process. Off by default.
+    [switch]$Autostart
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -142,6 +145,15 @@ if ($LASTEXITCODE -ne 0) {
 & $mcp install-hooks --check
 if ($LASTEXITCODE -ne 0) {
     throw "install-hooks --check failed with exit $LASTEXITCODE"
+}
+
+# --- autostart --------------------------------------------------------------
+
+if ($Autostart) {
+    & (Join-Path $installDir 'xemnas.exe') --autostart on
+    if ($LASTEXITCODE -ne 0) {
+        throw "autostart failed with exit $LASTEXITCODE"
+    }
 }
 
 Write-Host 'INSTALL done'
