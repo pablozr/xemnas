@@ -156,13 +156,10 @@ fn panel_summary<'a>(
     current: Option<&'a ProjectSummary>,
     list: Option<&'a [ProjectSummary]>,
 ) -> Option<&'a ProjectSummary> {
-    match (properties_id, list) {
-        (Some(id), Some(list)) => list
-            .iter()
-            .find(|item| item.id().as_str() == id)
-            .or(current),
-        _ => current,
-    }
+    properties_id
+        .zip(list)
+        .and_then(|(id, list)| list.iter().find(|item| item.id().as_str() == id))
+        .or(current)
 }
 
 /// The Projects screen view.

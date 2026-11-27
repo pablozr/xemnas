@@ -724,7 +724,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
         if self.editor.is_some() || self.preview.is_some() {
             return;
         }
-        let ids: Vec<String> = if self.query.trim().is_empty() {
+        let ids: Vec<String> = if !self.searching() {
             self.rows
                 .iter()
                 .map(|row| row.decision_id.clone())
@@ -830,7 +830,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             Action::Filter => {
                 if self.editor.is_some()
                     || self.preview.is_some()
-                    || !self.query.trim().is_empty()
+                    || self.searching()
                     || self.part.is_some()
                 {
                     return;
@@ -970,11 +970,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
         let primary = matches!(action, Action::Revise | Action::SaveExport(_));
         // A section with a single item shows open without a chevron (`§5`).
         let disclosure = if let Action::Context(index) = action {
-            let single = self
-                .detail
-                .as_ref()
-                .is_some_and(|detail| context_sections(detail)[index].1.len() == 1);
-            Some((self.contexts[index], single))
+            Some((self.contexts[index], self.context_single(index)))
         } else {
             None
         };
@@ -1083,7 +1079,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
     }
     fn index(&mut self, compact: bool, viewport: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::current(cx);
-        let searching = !self.query.trim().is_empty();
+        let searching = self.searching();
         let count = if searching {
             self.hits.len()
         } else {
@@ -1148,7 +1144,8 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
         let garden_rows = ((viewport - GARDEN_RESERVED) / crate::ui::scene::CELL_HEIGHT)
             .floor()
             .clamp(0.0, GARDEN_ROWS);
-        let garden = if garden_rows >= GARDEN_MIN_ROWS && !self.rows.is_empty() {
+        // The compact index (248 px) is narrower than the garden's 29 columns.
+        let garden = if garden_rows >= GARDEN_MIN_ROWS && !compact && !self.rows.is_empty() {
             self.garden()
         } else {
             None
@@ -1240,6 +1237,19 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             )
             .into_any_element()
     }
+    /// Whether the search text narrows the index.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Whether a context section holds a single item: it shows open and
+    /// without a chevron (`spec-lote2.md` §5).
+    fn context_single(&self, index: usize) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| context_sections(detail)[index].1.len() == 1)
+    }
+
     /// The garden of the index: the confirmed decisions, newest first, with
     /// the open one lit (`spec-lote2.md` §4.4).
     fn garden(&self) -> Option<Garden> {
@@ -1555,7 +1565,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             IndexItem::Empty => text_style(div(), TypeScale::BODY_SMALL)
                 .p(px(SpacingScale::S3))
                 .text_color(t.colors.text_muted())
-                .child(match (self.query.trim().is_empty(), self.active_part()) {
+                .child(match (!self.searching(), self.active_part()) {
                     (true, Some(part)) => text::empty_index_part(&part.name),
                     (true, None) => text::empty_index().to_owned(),
                     (false, Some(part)) => text::empty_search_part(&part.name),
@@ -1654,7 +1664,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                 return div().into_any_element();
             }
             if let Some(name) = self.active_part().map(|part| part.name.clone()) {
-                let searching = !self.query.trim().is_empty();
+                let searching = self.searching();
                 let clear = self.button(
                     "part-empty-clear".into(),
                     text::show_all_parts().into(),
@@ -1675,7 +1685,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                     .child(div().pt(px(SpacingScale::S2)).child(clear))
                     .into_any_element();
             }
-            return if self.query.trim().is_empty() {
+            return if !self.searching() {
                 crate::ui::patterns::empty_panel_mascot(
                     &t,
                     crate::screens::assistant::portrait(),
@@ -1895,7 +1905,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             .border_color(t.colors.hairline_divider())
             .pt(px(SpacingScale::S5));
         for (index, (label, items)) in context_sections(&detail).into_iter().enumerate() {
-            let single = items.len() == 1;
+            let single = self.context_single(index);
             let mut section = div()
                 .w_full()
                 .flex()

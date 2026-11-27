@@ -49,7 +49,7 @@ impl Garden {
     /// The lanterns that fit `cols`: the newest ones, always including the
     /// open one.
     fn shown(&self, cols: usize) -> Vec<Lantern> {
-        let capacity = (cols.saturating_sub(6) / 5 + 1).max(1);
+        let capacity = (cols as i64 - (FIRST + WIDTH)).max(0) as usize / STEP as usize + 1;
         let mut shown: Vec<Lantern> = self.lanterns.iter().take(capacity).copied().collect();
         if let Some(open) = self.lanterns.iter().find(|lantern| lantern.open) {
             if !shown.iter().any(|lantern| lantern.open) {
@@ -92,17 +92,16 @@ impl Garden {
         }
     }
 
-    fn lantern(&self, index: usize, rows: usize, t: f64, buf: &mut CellBuf) {
-        let lantern = self.lanterns[index];
-        let lx = FIRST + index as i64 * STEP;
+    fn lantern(lantern: Lantern, slot: usize, rows: usize, t: f64, buf: &mut CellBuf) {
+        let lx = FIRST + slot as i64 * STEP;
         let base = (0..WIDTH)
             .map(|k| Self::ground(rows, lx + k))
             .min()
             .unwrap_or(0)
             - 1;
-        let i = index as f64;
+        let i = slot as f64;
         let flick = 0.85 + 0.15 * (t * 2.3 + i * 1.9).sin() * (t * 3.7 + i).sin();
-        let owner = Owner::Object(10 + index as u16);
+        let owner = Owner::Object(10 + slot as u16);
         // Base and pillar.
         for k in 0..WIDTH {
             let ch = if k == 1 || k == 2 { '=' } else { ' ' };
@@ -236,8 +235,8 @@ impl SceneLayer for Garden {
     fn cells(&self, t: f64, buf: &mut CellBuf) {
         let (cols, rows) = (buf.cols(), buf.rows());
         Self::ambient(cols, rows, buf);
-        for (index, _) in self.shown(cols).into_iter().enumerate() {
-            self.lantern(index, rows, t, buf);
+        for (slot, lantern) in self.shown(cols).into_iter().enumerate() {
+            Self::lantern(lantern, slot, rows, t, buf);
         }
         Self::fireflies(rows, t, buf);
     }
@@ -311,6 +310,28 @@ mod tests {
         let shown = garden.shown(24);
         assert_eq!(shown.len(), 4);
         assert!(shown.iter().any(|lantern| lantern.open));
+    }
+
+    #[test]
+    fn the_lantern_drawn_for_the_open_decision_is_the_lit_one() {
+        let mut lanterns = vec![
+            Lantern {
+                version: 2,
+                open: false,
+            };
+            6
+        ];
+        lanterns[5] = Lantern {
+            version: 3,
+            open: true,
+        };
+        let done = frame(&Garden::new(lanterns), 2.4, 29, 30).expect("drawn");
+        let glow = done
+            .cells
+            .iter()
+            .filter(|cell| cell.tile.is_some_and(|(rgb, _)| rgb == GLOW))
+            .count();
+        assert!(glow > 0, "the open decision must be the lit lantern");
     }
 
     #[test]
