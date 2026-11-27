@@ -45,6 +45,13 @@ mod demo;
 extern "C" {}
 
 fn main() {
+    if std::env::args()
+        .skip(1)
+        .any(|argument| argument == "--version")
+    {
+        println!("xemnas {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Err(error) = telemetry::init() {
         eprintln!("telemetry init failed: {error}");
     }
