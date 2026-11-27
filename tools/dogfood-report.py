@@ -44,7 +44,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 START = "<!-- dogfood:auto:start -->"
@@ -351,7 +351,7 @@ def quarantine_text(outbox):
 
 
 def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
-           settings=None, install_dir=None, repo=None):
+           settings=None, install_dir=None, repo=None, events=None):
     days, lists = collect(db, tz)
     if outbox is not None:
         count_rejected(outbox, tz, days)
@@ -400,11 +400,206 @@ def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
     summary = outbox_line(outbox, tz) if outbox is not None else None
     if summary:
         lines += ["", summary]
+    since = iso_since(now)
+    if events is not None and Path(events).is_dir():
+        prompt, prompt_ms, stop = hook_totals(events, since[:10])
+        p95 = f"{percentile(prompt_ms, 0.95)} ms" if prompt_ms else DASH
+        lines += [
+            "",
+            "Hook prompt: injetou={}, vazio={}, app fechado={}, timeout={}, "
+            "erro={}; ms p95={}.".format(
+                prompt["injected"],
+                prompt["empty"],
+                prompt["app_closed"],
+                prompt["timeout"],
+                prompt["error"],
+                p95,
+            ),
+            "Hook stop: sent={}, queued={}, parked={}, refused={}, failed={}.".format(
+                stop["sent"],
+                stop["queued"],
+                stop["parked"],
+                stop["refused"],
+                stop["failed"],
+            ),
+        ]
+    totals, omitted = request_totals(db, since)
+    if totals:
+        lines += [
+            "",
+            "Pedidos de contexto: injetados={}, sem correspondência={}, "
+            "já entregues={}, desligado={}, não registrado={}; omitidos: "
+            "orçamento={}, já entregues={}.".format(
+                totals["injected"],
+                totals["no_match"],
+                totals["all_delivered"],
+                totals["disabled"],
+                totals["unregistered"],
+                omitted[0],
+                omitted[1],
+            ),
+        ]
+    lookups = decision_lookups_after_injection(db, since)
+    if lookups and lookups[1]:
+        lines += ["", f"MCP: get_decision após injeção: {lookups[0]} de {lookups[1]}."]
+    if projects is not None and outbox is not None:
+        lines += ["", readiness_sentence(readiness(db, now, outbox, days, events))]
     alarms = alarm_lines(days, settings, install_dir, repo)
     if alarms:
         lines += ["", "**Alarme:** " + "; ".join(alarms) + "."]
     lines += ["", f"Atualizado em {now.strftime('%Y-%m-%d %H:%M')} (hora local).", "", END]
     return "\n".join(lines)
+
+
+def iso_since(now, days=7):
+    """UTC cutoff `days` before `now`, in the RFC 3339 shape the tables store."""
+    return (now - timedelta(days=days)).astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def hook_totals(events, since_day):
+    """Prompt and stop counters from the event files of the last `days`."""
+    prompt = defaultdict(int)
+    prompt_ms = []
+    stop = defaultdict(int)
+    if events is None or not Path(events).is_dir():
+        return prompt, prompt_ms, stop
+    for path in sorted(Path(events).glob("*.jsonl")):
+        if path.stem < since_day:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            outcome = event.get("o")
+            if not isinstance(outcome, str):
+                continue
+            if event.get("h") == "prompt":
+                prompt[outcome] += 1
+                if isinstance(event.get("ms"), int):
+                    prompt_ms.append(event["ms"])
+            elif event.get("h") == "stop":
+                count = event.get("n")
+                stop[outcome] += count if isinstance(count, int) else 1
+    return prompt, prompt_ms, stop
+
+
+def request_totals(db, since):
+    """Context requests by outcome, with the two omission sums."""
+    totals = defaultdict(int)
+    omitted = [0, 0]
+    if not has_table(db, "context_requests"):
+        return totals, omitted
+    rows = db.execute(
+        "SELECT outcome, COUNT(*), COALESCE(SUM(omitted_budget), 0), "
+        "COALESCE(SUM(omitted_delivered), 0) FROM context_requests "
+        "WHERE created_at >= ? GROUP BY outcome",
+        (since,),
+    )
+    for outcome, count, budget, delivered in rows:
+        totals[outcome] = count
+        omitted[0] += budget
+        omitted[1] += delivered
+    return totals, omitted
+
+
+def decision_lookups_after_injection(db, since):
+    """`(after, total)` of answered decision lookups, or None without the column."""
+    if not has_table(db, "agent_queries"):
+        return None
+    columns = {row[1] for row in db.execute("PRAGMA table_info(agent_queries)")}
+    if "injected_before" not in columns:
+        return None
+    total = db.execute(
+        "SELECT COUNT(*) FROM agent_queries WHERE tool = 'decision' "
+        "AND outcome = 'answered' AND created_at >= ? AND injected_before IS NOT NULL",
+        (since,),
+    ).fetchone()[0]
+    after = db.execute(
+        "SELECT COUNT(*) FROM agent_queries WHERE tool = 'decision' "
+        "AND outcome = 'answered' AND created_at >= ? AND injected_before = 1",
+        (since,),
+    ).fetchone()[0]
+    return after, total
+
+
+def refused_in_window(outbox, since):
+    """Intact envelopes the app refused inside the window (count only)."""
+    if outbox is None:
+        return 0
+    cutoff = datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp()
+    count = 0
+    for path in outbox_files(outbox, "refused"):
+        if path.name.endswith(".diag.json"):
+            continue
+        try:
+            if path.stat().st_mtime >= cutoff:
+                count += 1
+        except OSError:
+            continue
+    return count
+
+
+def readiness(db, now, outbox, days, events):
+    """The 7-day readiness numbers of the core track (counts only)."""
+    since = iso_since(now)
+    since_day = since[:10]
+    accepted = db.execute(
+        "SELECT COUNT(*) FROM capture_receipts WHERE received_at >= ?", (since,)
+    ).fetchone()[0]
+    rejected = defaultdict(int)
+    if outbox is not None:
+        for path in outbox_files(outbox, "rejected"):
+            body = read_json(path)
+            stamp = body.get("rejected_at")
+            if isinstance(stamp, str) and stamp >= since:
+                code = body.get("code")
+                rejected[code if isinstance(code, str) else "desconhecido"] += 1
+    refused = refused_in_window(outbox, since)
+    _, _, stop = hook_totals(events, since_day)
+    failed = stop.get("failed", 0)
+    lost = sum(count for code, count in rejected.items() if code != "project_not_registered")
+    denominator = accepted + lost + refused + failed
+    recent = [data for day, data in days.items() if day >= since_day]
+    sessions = sum(data["sessions"] for data in recent)
+    hooked = sum(data["hook_sessions"] for data in recent)
+    injected = 0
+    if has_table(db, "context_injections"):
+        columns = {row[1] for row in db.execute("PRAGMA table_info(context_injections)")}
+        if "session_id" in columns:
+            injected = db.execute(
+                "SELECT COUNT(DISTINCT session_id) FROM context_injections "
+                "WHERE created_at >= ?",
+                (since,),
+            ).fetchone()[0]
+    return {
+        "acceptance": accepted / denominator if denominator else None,
+        "losses": lost + failed,
+        "coverage": hooked / sessions if sessions else None,
+        "injection": injected / hooked if hooked else None,
+    }
+
+
+def readiness_sentence(values):
+    """One line: the numbers against the targets, counts only."""
+    def percent(value):
+        return f"{value:.0%}" if value is not None else DASH
+
+    return (
+        "**Critério de pronto (últimos 7 dias):** "
+        f"aceitação {percent(values['acceptance'])} (meta ≥95%); "
+        f"perdas {values['losses']} (meta 0); "
+        f"cobertura de sessões {percent(values['coverage'])} (meta ≥95%); "
+        f"injeção em {percent(values['injection'])} das sessões vistas (meta ≥80%)."
+    )
 
 
 def settings_path(home):
@@ -464,6 +659,7 @@ def main(argv=None):
     data_dir = db_path.parent.parent
     projects = args.claude_projects or home / ".claude" / "projects"
     checkpoints = args.checkpoints or data_dir / "adapter" / "claude-code"
+    events = data_dir / "adapter" / "claude-code" / "events"
     settings = args.settings or settings_path(home)
     install_dir = args.install_dir or home / ".xemnas" / "bin"
     repo = args.repo or Path(__file__).resolve().parent.parent
@@ -472,7 +668,7 @@ def main(argv=None):
         db = open_readonly(db_path)
         try:
             block = render(db, now.tzinfo, now, outbox, projects, checkpoints,
-                           settings, install_dir, repo)
+                           settings, install_dir, repo, events)
         finally:
             db.close()
     except sqlite3.Error as error:

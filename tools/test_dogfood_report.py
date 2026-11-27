@@ -291,6 +291,110 @@ class DogfoodReportTests(unittest.TestCase):
             exe.unlink()
             self.assertFalse(report.hooks_installed(settings_with()))
 
+    def test_core_track_lines_and_the_readiness_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db_path = root / "app.db"
+            db = sqlite3.connect(db_path)
+            db.executescript(SCHEMA)
+            db.execute("ALTER TABLE context_injections ADD COLUMN session_id TEXT")
+            stamp = "2026-10-06T12:00:00Z"
+            db.executemany(
+                "INSERT INTO capture_receipts VALUES (?, ?)",
+                [(f"c{n}", stamp) for n in range(9)],
+            )
+            db.execute(
+                "CREATE TABLE context_requests (id INTEGER PRIMARY KEY, created_at TEXT, "
+                "project_id TEXT, outcome TEXT, considered INTEGER, omitted_budget INTEGER, "
+                "omitted_delivered INTEGER, tokens INTEGER, ms INTEGER)"
+            )
+            db.executemany(
+                "INSERT INTO context_requests (created_at, project_id, outcome, "
+                "considered, omitted_budget, omitted_delivered, tokens, ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (stamp, "p1", "injected", 3, 1, 0, 100, 5),
+                    (stamp, "p1", "injected", 2, 0, 1, 80, 4),
+                    (stamp, "p1", "no_match", 0, 0, 0, 0, 1),
+                ],
+            )
+            db.execute(
+                "CREATE TABLE agent_queries (project_id TEXT, tool TEXT, outcome TEXT, "
+                "chars INTEGER, created_at TEXT, injected_before INTEGER)"
+            )
+            db.executemany(
+                "INSERT INTO agent_queries VALUES ('p1', 'decision', 'answered', 10, ?, ?)",
+                [(stamp, 1), (stamp, 0)],
+            )
+            db.executemany(
+                "INSERT INTO context_injections VALUES (?, ?, ?, ?)",
+                [(stamp, 100, 0, "s1"), (stamp, 100, 0, "s2")],
+            )
+            db.commit()
+            db.close()
+
+            outbox = root / "outbox"
+            (outbox / "pending").mkdir(parents=True)
+            (outbox / "rejected").mkdir()
+            (outbox / "rejected" / "d.json").write_text(
+                json.dumps({"filename": "d.json", "code": "invalid_fingerprint",
+                            "rejected_at": stamp}),
+                encoding="utf-8",
+            )
+            projects = root / "projects"
+            checkpoints = root / "checkpoints"
+            moment = (NOW - timedelta(days=1)).timestamp()
+            for index in range(2):
+                transcript = projects / "C--x" / f"t{index}.jsonl"
+                transcript.parent.mkdir(parents=True, exist_ok=True)
+                transcript.write_text("{}", encoding="utf-8")
+                os.utime(transcript, (moment, moment))
+                checkpoint = checkpoints / f"s{index}.json"
+                checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                checkpoint.write_text("{}", encoding="utf-8")
+                os.utime(checkpoint, (moment, moment))
+            events = root / "events"
+            events.mkdir()
+            lines = [
+                {"h": "prompt", "o": "injected", "ms": 10},
+                {"h": "prompt", "o": "empty", "ms": 5},
+                {"h": "prompt", "o": "app_closed", "ms": 2},
+                {"h": "prompt", "o": "timeout", "ms": 300},
+                {"h": "stop", "o": "sent", "n": 9},
+                {"h": "stop", "o": "refused", "n": 1},
+                {"h": "stop", "o": "failed", "n": 1},
+            ]
+            (events / "2026-10-06.jsonl").write_text(
+                "\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8"
+            )
+
+            db = sqlite3.connect(db_path)
+            block = report.render(
+                db, TZ, NOW, outbox, projects, checkpoints, events=events
+            )
+            db.close()
+            self.assertIn(
+                "Hook prompt: injetou=1, vazio=1, app fechado=1, timeout=1, erro=0; "
+                "ms p95=300 ms.",
+                block,
+            )
+            self.assertIn(
+                "Hook stop: sent=9, queued=0, parked=0, refused=1, failed=1.", block
+            )
+            self.assertIn(
+                "Pedidos de contexto: injetados=2, sem correspondência=1, "
+                "já entregues=0, desligado=0, não registrado=0; omitidos: "
+                "orçamento=1, já entregues=1.",
+                block,
+            )
+            self.assertIn("MCP: get_decision após injeção: 1 de 2.", block)
+            self.assertIn("**Critério de pronto (últimos 7 dias):**", block)
+            self.assertIn("aceitação 82%", block)  # 9 / (9 + 1 + 0 + 1)
+            self.assertIn("perdas 2", block)
+            self.assertIn("cobertura de sessões 100%", block)
+            self.assertIn("injeção em 100%", block)
+            self.assertNotIn(str(root), block)
+
     def test_missing_db_or_markers_do_not_touch_the_doc(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
