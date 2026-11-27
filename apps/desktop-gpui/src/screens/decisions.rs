@@ -57,10 +57,13 @@ impl<T> DecisionsStores for T where
 
 /// Decisions loaded per page of the index.
 const PAGE: usize = 50;
-/// Room one index row takes, for the garden to know what the list leaves.
-const ROW_HEIGHT: f32 = 84.0;
-/// Room a month heading takes, in the same estimate.
-const MONTH_HEIGHT: f32 = 40.0;
+/// Rows the garden of the index needs to hold every lantern whole, and the
+/// height of the reference (35 rows).
+const GARDEN_MIN_ROWS: f32 = 20.0;
+const GARDEN_ROWS: f32 = 35.0;
+/// What the window spends above the garden: the bars, the index header and
+/// footer, and about four list rows.
+const GARDEN_RESERVED: f32 = 660.0;
 
 struct Backend<S> {
     decisions: Decisions<S>,
@@ -1078,7 +1081,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             )
             .into_any_element()
     }
-    fn index(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn index(&mut self, compact: bool, viewport: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = Theme::current(cx);
         let searching = !self.query.trim().is_empty();
         let count = if searching {
@@ -1139,10 +1142,16 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             cx.processor(|this, ix: usize, _, cx| this.index_item(ix, cx)),
         )
         .size_full();
-        let garden = if self.rows.is_empty() {
-            None
-        } else {
+        // The garden takes the foot of the index: it grows from the 20 rows
+        // that hold every lantern up to the 35 of the reference, and goes
+        // away when the window cannot spare them (`spec-lote2.md` §3.2).
+        let garden_rows = ((viewport - GARDEN_RESERVED) / crate::ui::scene::CELL_HEIGHT)
+            .floor()
+            .clamp(0.0, GARDEN_ROWS);
+        let garden = if garden_rows >= GARDEN_MIN_ROWS && !self.rows.is_empty() {
             self.garden()
+        } else {
+            None
         };
         div()
             .w(px(if compact { 248.0 } else { 296.0 }))
@@ -1198,10 +1207,6 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                     .relative()
                     .flex_1()
                     .min_h(px(0.0))
-                    // The list takes only what its rows need, so the garden
-                    // gets the room it leaves (`spec-lote2.md` §3.2).
-                    .max_h(px(self.index_estimate()))
-                    .pb(px(SpacingScale::S3))
                     .child(rows)
                     .child(scroll_thumb(&t, &self.index_list, &self.index_scroll)),
             )
@@ -1209,10 +1214,8 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                 let scene =
                     scene_canvas(Rc::new(garden), scene_time(cx.entity_id(), cx)).size_full();
                 div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .px(px(SpacingScale::S2))
-                    .pb(px(SpacingScale::S2))
+                    .flex_none()
+                    .h(px(garden_rows * crate::ui::scene::CELL_HEIGHT))
                     .flex()
                     .flex_col()
                     .child(scene)
@@ -1257,21 +1260,6 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                 })
                 .collect(),
         ))
-    }
-
-    /// The room the index rows need, so the list leaves the rest to the
-    /// garden instead of filling the column.
-    fn index_estimate(&self) -> f32 {
-        let mut month = "";
-        let mut months = 0usize;
-        for row in &self.rows {
-            let key = row.confirmed_at.get(..7).unwrap_or("");
-            if key != month || row.confirmed_at.is_empty() {
-                month = key;
-                months += 1;
-            }
-        }
-        self.rows.len() as f32 * ROW_HEIGHT + months as f32 * MONTH_HEIGHT
     }
 
     /// A filter chip of the index: 24 px high over a light glass fill, so the
@@ -2538,7 +2526,7 @@ impl<S: DecisionsStores + Send + 'static> Render for DecisionsScreen<S> {
             reader = reader.relative().child(toast(&t, notice, SpacingScale::S6));
         }
         reader = reader.child(div().flex_1().min_h(px(0.0)).child(content));
-        let index = self.index(compact, cx);
+        let index = self.index(compact, f32::from(window.viewport_size().height), cx);
         // Focus moves once the menu's options (or the trigger) exist.
         if let Some(into_menu) = self.part_focus.take() {
             let key = if into_menu && self.part_menu.is_open() {
