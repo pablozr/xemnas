@@ -21,7 +21,9 @@ failed/skipped assessments. Rejected counts the files in `outbox/rejected/` per 
 day of their `rejected_at` (captures the app refused, never in the database); the line
 below the table gives the outbox right now: pending files (waiting for the app to open,
 oldest by `observed_at`, else file mtime) and rejected files per reason code. Only
-counts and codes are read from the outbox; the quarantine (`unregistered/`) adds
+counts and codes are read from the outbox; a rejected diagnostic may also carry
+`canonical_path` and `project_candidate`, which this report ignores (only `code`
+enters the document). The quarantine (`unregistered/`) adds
 "Aguardando registro: <folder name> (N)" per root. Percentiles use the same nearest-rank rule
 (index = round((n - 1) * p)). Days are local-time days; the database stores UTC.
 """

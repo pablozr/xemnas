@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -360,6 +361,90 @@ fn hook_stop_passes_over_unregistered_projects_without_jamming() {
 
     hook(&data_dir, "session-end", &event);
     assert_eq!(seen.lock().expect("lock").len(), 2, "nothing new to send");
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_4xx_other_than_403_keeps_the_envelope_and_does_not_stall_the_session() {
+    let data_dir = temporary_directory("stop-422");
+    let transcript = data_dir.join("t.jsonl");
+    write_transcript(&transcript);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (port, seen) = fake_api_by(
+        move |_| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                "422 Unprocessable Entity"
+            } else {
+                "202 Accepted"
+            }
+        },
+        json!({ "capture_id": "c" }),
+    );
+    write_runtime(&data_dir, port);
+    let event = json!({ "session_id": "sess-1", "transcript_path": transcript,
+        "cwd": "C:/proj", "hook_event_name": "Stop", "stop_hook_active": false });
+
+    let output = hook(&data_dir, "stop", &event);
+    assert!(output.status.success() && output.stdout.is_empty());
+    assert_eq!(seen.lock().expect("lock").len(), 1, "p1 only; p2 is held");
+
+    let refused = data_dir.join("outbox").join("refused");
+    let names: Vec<String> = std::fs::read_dir(&refused)
+        .expect("refused dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(names.len(), 2, "the envelope plus its diagnostic");
+    let envelope = names
+        .iter()
+        .find(|name| !name.ends_with(".diag.json"))
+        .expect("envelope");
+    let body: Value = serde_json::from_str(
+        &std::fs::read_to_string(refused.join(envelope)).expect("refused envelope"),
+    )
+    .expect("json");
+    assert_eq!(body["schema_version"], json!(1));
+    let stem = envelope.strip_suffix(".json").expect("envelope suffix");
+    let diagnostic: Value = serde_json::from_str(
+        &std::fs::read_to_string(refused.join(format!("{stem}.diag.json"))).expect("no diagnostic"),
+    )
+    .expect("json diag");
+    assert_eq!(diagnostic["status"], json!(422));
+
+    let checkpoint = data_dir
+        .join("adapter")
+        .join("claude-code")
+        .join("sess-1.json");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(checkpoint).expect("checkpoint"))
+            .expect("json");
+    assert_eq!(
+        saved["last_prompt_uuid"],
+        json!("p1"),
+        "the refused turn is not retried forever"
+    );
+
+    let output = hook(&data_dir, "session-end", &event);
+    assert!(output.status.success());
+    assert_eq!(
+        seen.lock().expect("lock").len(),
+        2,
+        "the next turn is still sent"
+    );
+    assert_eq!(
+        std::fs::read_dir(data_dir.join("outbox").join("pending"))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "an accepted turn does not fall back to the outbox"
+    );
+
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 

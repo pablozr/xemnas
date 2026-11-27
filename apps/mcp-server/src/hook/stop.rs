@@ -11,6 +11,10 @@
 //! fold into it; it goes out once a later non-trivial turn exists. `SessionEnd`
 //! (`flush`) sends everything.
 //!
+//! **Refused.** A 4xx other than 403 does not stall the session: the envelope
+//! is kept intact in `outbox/refused` with a `{status, at}` diagnostic beside
+//! it, the checkpoint advances and the next turn is still sent.
+//!
 //! **Checkpoint.** `<data_dir>/adapter/claude-code/<session>.json` (one file per
 //! session, so concurrent sessions never share a write) keeps the byte offset of
 //! the *start of the held group* and the uuid of the last turn sent. The next
@@ -43,7 +47,7 @@ pub const MAX_FOLDED_TURNS: usize = 10;
 const SCAN_LIMIT: usize = MAX_TURNS_PER_STOP * (1 + MAX_FOLDED_TURNS) + 1;
 
 /// Folders resolved for the root per capture; beyond it the best repository found wins.
-const MAX_ROOT_LOOKUPS: usize = 64;
+pub(crate) const MAX_ROOT_LOOKUPS: usize = 64;
 
 /// Runs a `SessionEnd` flush may take to drain a long backlog.
 const MAX_FLUSH_RUNS: usize = 100;
@@ -67,7 +71,9 @@ pub struct Report {
     pub queued: usize,
     /// Turns skipped because the app does not know the project (403).
     pub skipped: usize,
-    /// Status of the 4xx (other than 403) that stopped the run.
+    /// Envelopes kept in `outbox/refused` after a 4xx other than 403.
+    pub refused: usize,
+    /// Status of the last 4xx (other than 403) refused in this run.
     pub rejected: Option<u16>,
     /// Transcript bytes read.
     pub bytes_read: u64,
@@ -99,27 +105,27 @@ pub fn execute(event: &Value, paths: &AppPaths, flush: bool) -> Result<(), &'sta
     }
     if let Some(status) = report.rejected {
         eprintln!(
-            "xemnas hook: stop capture rejected status={status} sent={} queued={}",
-            report.sent, report.queued
+            "xemnas hook: stop capture rejected status={status} sent={} queued={} refused={}",
+            report.sent, report.queued, report.refused
         );
     }
     Ok(())
 }
 
 /// A turn that opens a capture plus the trivial turns folded into it.
-struct Group {
+pub(crate) struct Group {
     /// The opening turn with the folded prompts and answers appended.
-    turn: Turn,
+    pub(crate) turn: Turn,
     /// Last turn consumed by the group (the opening one when nothing folded).
-    last_uuid: String,
-    last_start: u64,
+    pub(crate) last_uuid: String,
+    pub(crate) last_start: u64,
 }
 
 /// Groups `turns` (oldest first). A trivial turn folds into the group before it
 /// in the same read, up to [`MAX_FOLDED_TURNS`]; with no group before it (the
 /// first turn of the session, or the first after a flushed one) it opens its
 /// own. A group already sent is never reopened: it is not in the read.
-fn group(turns: Vec<Turn>) -> Vec<Group> {
+pub(crate) fn group(turns: Vec<Turn>) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     let mut folded = 0;
     for turn in turns {
@@ -223,9 +229,11 @@ pub fn capture(
                     report.skipped += 1;
                 }
                 Outcome::Rejected(status) => {
+                    if sender.refuse(&envelope, status).is_err() {
+                        return Err("capture could not be stored");
+                    }
+                    report.refused += 1;
                     report.rejected = Some(status);
-                    report.more = false;
-                    break;
                 }
                 Outcome::Failed => return Err("capture could not be stored"),
             }
@@ -250,7 +258,7 @@ pub fn capture(
 
 /// `<data_dir>/adapter/claude-code/<session>.json`; the session id is reduced to
 /// `[A-Za-z0-9-]` (anything else becomes `_`) and capped at 128 characters.
-fn checkpoint_path(data_dir: &Path, session_id: &str) -> std::path::PathBuf {
+pub(crate) fn checkpoint_path(data_dir: &Path, session_id: &str) -> std::path::PathBuf {
     let name: String = session_id
         .chars()
         .take(128)
@@ -268,12 +276,12 @@ fn checkpoint_path(data_dir: &Path, session_id: &str) -> std::path::PathBuf {
         .join(format!("{name}.json"))
 }
 
-fn load(path: &Path) -> Option<Checkpoint> {
+pub(crate) fn load(path: &Path) -> Option<Checkpoint> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 /// Atomic write: temporary sibling, then rename.
-fn save(path: &Path, checkpoint: &Checkpoint) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, checkpoint: &Checkpoint) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

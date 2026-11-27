@@ -1,5 +1,11 @@
 //! Outbox drain: import captures the adapter could not deliver while the app was
 //! closed.
+//!
+//! A capture refused with any other 4xx is kept intact in `refused/` by the
+//! hook, with a `.diag.json` beside it: the drain only counts that folder and
+//! never deletes it. Diagnostics in `rejected/` may carry `canonical_path` and
+//! `project_candidate` so a lost capture names where it came from; the dogfood
+//! report still reads only `code`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -23,6 +29,9 @@ const SENDING: &str = "sending";
 const ACCEPTED: &str = "accepted";
 /// Subdirectory with safe diagnostics for items that can never be imported.
 const REJECTED: &str = "rejected";
+/// Subdirectory with envelopes the app refused with a 4xx other than 403, kept
+/// intact by the hook. The drain never reads, moves or deletes them.
+const REFUSED: &str = "refused";
 /// Subdirectory with intact items parked by older versions after repeated refusals;
 /// `retry_stalled` restores them. Nothing parks new items here anymore.
 const STALLED: &str = "stalled";
@@ -106,6 +115,8 @@ pub struct DrainReport {
     /// Quarantined captures released back to `pending/` because their folder
     /// is now a registered project.
     pub released: usize,
+    /// Intact envelopes in `refused/` (kept, never touched by the drain).
+    pub refused: usize,
 }
 
 /// Where a quarantined capture came from, kept in `unregistered/index.json`.
@@ -187,6 +198,7 @@ pub fn drain_with(
                     &claimed,
                     "invalid_json",
                     "malformed JSON",
+                    None,
                     &mut report,
                 );
                 continue;
@@ -195,12 +207,14 @@ pub fn drain_with(
 
         if let Err(error) = validate_envelope(&value) {
             let detail = validation_detail(&error);
+            let origin = origin_of(&value, api);
             reject(
                 root,
                 &filename,
                 &claimed,
                 "schema_invalid",
                 &detail,
+                origin.as_ref(),
                 &mut report,
             );
             continue;
@@ -210,12 +224,18 @@ pub fn drain_with(
             Ok(envelope) => envelope,
             Err(error) => {
                 let detail = format!("line {}, column {}", error.line(), error.column());
+                // Rare path: read the claimed file again to name the project.
+                let origin = fs::read_to_string(&claimed)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|value| origin_of(&value, api));
                 reject(
                     root,
                     &filename,
                     &claimed,
                     "deserialize_failed",
                     &detail,
+                    origin.as_ref(),
                     &mut report,
                 );
                 continue;
@@ -250,6 +270,7 @@ pub fn drain_with(
                 &claimed,
                 "invalid_fingerprint",
                 "declared fingerprint does not match the content",
+                Some(&origin_of_envelope(&envelope, api)),
                 &mut report,
             ),
             Err(IngestError::Conflict) => reject(
@@ -258,6 +279,7 @@ pub fn drain_with(
                 &claimed,
                 "artifact_id_conflict",
                 "payload repeats an artifact id",
+                Some(&origin_of_envelope(&envelope, api)),
                 &mut report,
             ),
             Err(IngestError::NotFound) => reject(
@@ -266,6 +288,7 @@ pub fn drain_with(
                 &claimed,
                 "ingest_not_found",
                 "capture could not be located after ingest",
+                Some(&origin_of_envelope(&envelope, api)),
                 &mut report,
             ),
         }
@@ -273,7 +296,7 @@ pub fn drain_with(
 
     // Once per root after the loop: evicting per parked item rescans the index.
     for canonical_path in &parked_roots {
-        evict_over_cap(root, canonical_path, &mut quarantine, &mut report);
+        evict_over_cap(root, canonical_path, api, &mut quarantine, &mut report);
     }
     save_quarantine(root, &quarantine);
     summarize_quarantine(&quarantine, &mut report);
@@ -281,7 +304,25 @@ pub fn drain_with(
     report.pruned = prune_older(&accepted_dir, policy.accepted_retention, &accepted_now)?;
     report.pruned_rejected =
         prune_older(&rejected_dir, policy.rejected_retention, &BTreeSet::new())?;
+    report.refused = count_refused(root)?;
     Ok(report)
+}
+
+/// Counts the intact envelopes in `refused/` without touching them.
+fn count_refused(root: &Path) -> Result<usize, OutboxError> {
+    let directory = root.join(REFUSED);
+    if !directory.is_dir() {
+        return Ok(0);
+    }
+    Ok(json_files(&directory)?
+        .iter()
+        .filter(|path| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".diag.json"))
+        })
+        .count())
 }
 
 /// Moves every item parked in `stalled/` back to `pending/`, resetting its
@@ -398,6 +439,7 @@ fn park_unregistered(
 fn evict_over_cap(
     root: &Path,
     canonical_path: &str,
+    api: &dyn CaptureApi,
     index: &mut QuarantineIndex,
     report: &mut DrainReport,
 ) {
@@ -418,12 +460,17 @@ fn evict_over_cap(
         .collect();
     for name in evicted {
         let path = root.join(UNREGISTERED).join(&name);
+        let origin = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| origin_of(&value, api));
         reject(
             root,
             &name,
             &path,
             "quarantine_full",
             "too many captures of an unregistered project; the oldest was dropped",
+            origin.as_ref(),
             report,
         );
         index.remove(&name);
@@ -517,6 +564,16 @@ fn unique_temporary(directory: &Path, filename: &str) -> PathBuf {
     directory.join(format!("{filename}.{}.{}.tmp", std::process::id(), unique))
 }
 
+/// Where a rejected capture came from, written into the safe diagnostic once
+/// the JSON parsed far enough to name the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RejectOrigin {
+    /// The project path the envelope declared.
+    canonical_path: String,
+    /// The path itself or the nearest registered ancestor (at most 8 levels).
+    project_candidate: Option<String>,
+}
+
 /// Writes the safe diagnostic for a rejected item and removes the claimed file.
 fn reject(
     root: &Path,
@@ -524,16 +581,21 @@ fn reject(
     claimed: &Path,
     code: &str,
     detail: &str,
+    origin: Option<&RejectOrigin>,
     report: &mut DrainReport,
 ) {
     let rejected_file = root.join(REJECTED).join(filename);
     let temporary = unique_temporary(&root.join(REJECTED), filename);
-    let diagnostic = json!({
+    let mut diagnostic = json!({
         "filename": filename,
         "code": code,
         "detail": detail,
         "rejected_at": now_rfc3339(),
     });
+    if let Some(origin) = origin {
+        diagnostic["canonical_path"] = json!(origin.canonical_path);
+        diagnostic["project_candidate"] = json!(origin.project_candidate);
+    }
     let Ok(text) = serde_json::to_string_pretty(&diagnostic) else {
         let _ = restore_to_pending(root, filename, claimed);
         return;
@@ -557,6 +619,39 @@ fn reject(
             let _ = restore_to_pending(root, filename, claimed);
         }
     }
+}
+
+/// Origin of a value that parsed as JSON, when it names the project.
+fn origin_of(value: &Value, api: &dyn CaptureApi) -> Option<RejectOrigin> {
+    let canonical_path = value.get("project")?.get("canonical_path")?.as_str()?;
+    Some(origin(canonical_path, api))
+}
+
+/// Origin of an envelope that already deserialized.
+fn origin_of_envelope(envelope: &CaptureEnvelope, api: &dyn CaptureApi) -> RejectOrigin {
+    origin(&envelope.project.canonical_path, api)
+}
+
+fn origin(canonical_path: &str, api: &dyn CaptureApi) -> RejectOrigin {
+    RejectOrigin {
+        canonical_path: canonical_path.to_string(),
+        project_candidate: nearest_registered(canonical_path, api),
+    }
+}
+
+/// The path itself or its nearest ancestor (at most 8 levels) that the API
+/// accepts as a registered project now.
+fn nearest_registered(canonical_path: &str, api: &dyn CaptureApi) -> Option<String> {
+    let mut candidate = Some(PathBuf::from(canonical_path));
+    for _ in 0..=8 {
+        let path = candidate?;
+        let text = path.to_string_lossy();
+        if api.is_registered(&text) {
+            return Some(text.into_owned());
+        }
+        candidate = path.parent().map(Path::to_path_buf);
+    }
+    None
 }
 
 /// Moves a claimed file back to `pending/`.
@@ -682,6 +777,7 @@ mod tests {
     use super::{drain, retry_stalled, unique_temporary, DrainReport, OutboxError};
     use crate::captures::{CaptureApi, IngestError, IngestOutcome, Receipt};
     use integration_contracts::capture::{artifact_fingerprint, CaptureEnvelope};
+    use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -854,6 +950,10 @@ mod tests {
         assert!(
             !diagnostic.contains("SECRET_MARKER_XYZ"),
             "diagnostic must not carry the envelope content: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains("canonical_path") && !diagnostic.contains("project_candidate"),
+            "invalid JSON has no project to name: {diagnostic}"
         );
         assert!(!root.join("pending").join(&name).exists());
 
@@ -1036,6 +1136,90 @@ mod tests {
             "a freshly accepted item must not be pruned"
         );
         assert!(root.join("accepted").join(&name).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Rejects every item with `error` and reports `registered` as projects.
+    struct RejectingApi {
+        error: IngestError,
+        registered: Vec<String>,
+    }
+
+    impl CaptureApi for RejectingApi {
+        fn ingest(
+            &self,
+            _envelope: &CaptureEnvelope,
+            _idempotency_key: &str,
+        ) -> Result<IngestOutcome, IngestError> {
+            Err(self.error.clone())
+        }
+
+        fn receipt(&self, _capture_id: &str) -> Result<Receipt, IngestError> {
+            Err(IngestError::NotFound)
+        }
+
+        fn is_registered(&self, canonical_path: &str) -> bool {
+            self.registered.iter().any(|path| path == canonical_path)
+        }
+    }
+
+    #[test]
+    fn a_rejected_diagnostic_names_the_project_and_its_registered_ancestor() {
+        let root = temporary_directory("origin");
+        let name = filename();
+        write_pending(&root, &name, &valid_envelope_json("key-1", "C:/proj/sub"));
+        let api = RejectingApi {
+            error: IngestError::InvalidFingerprint,
+            registered: vec!["C:/proj".to_string()],
+        };
+
+        drain(&root, &api, RETENTION).expect("drain");
+        let diagnostic: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("rejected").join(&name)).expect("diagnostic"),
+        )
+        .expect("json");
+        assert_eq!(diagnostic["canonical_path"], json!("C:/proj/sub"));
+        assert_eq!(diagnostic["project_candidate"], json!("C:/proj"));
+        assert_eq!(diagnostic["code"], json!("invalid_fingerprint"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rejected_diagnostic_without_a_registered_ancestor_says_null() {
+        let root = temporary_directory("origin-none");
+        let name = filename();
+        write_pending(&root, &name, &valid_envelope_json("key-1", "C:/nope/sub"));
+        let api = RejectingApi {
+            error: IngestError::InvalidFingerprint,
+            registered: Vec::new(),
+        };
+
+        drain(&root, &api, RETENTION).expect("drain");
+        let diagnostic: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("rejected").join(&name)).expect("diagnostic"),
+        )
+        .expect("json");
+        assert_eq!(diagnostic["canonical_path"], json!("C:/nope/sub"));
+        assert!(diagnostic["project_candidate"].is_null());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refused_envelopes_are_counted_and_never_touched() {
+        let root = temporary_directory("refused");
+        let refused = root.join("refused");
+        fs::create_dir_all(&refused).expect("refused dir");
+        fs::write(refused.join("a.json"), "{}").expect("envelope");
+        fs::write(refused.join("a.diag.json"), "{}").expect("diag");
+
+        let report = drain(&root, &AcceptingApi::default(), RETENTION).expect("drain");
+        assert_eq!(report.refused, 1, "only the envelope is counted");
+        assert!(refused.join("a.json").exists());
+        assert!(refused.join("a.diag.json").exists());
+        assert!(!root.join("pending").join("a.json").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
