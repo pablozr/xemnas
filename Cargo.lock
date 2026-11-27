@@ -1372,6 +1372,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "integration-contracts",
  "local-api",
  "rfd",
  "rusqlite",

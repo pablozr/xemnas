@@ -49,3 +49,5 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 [dev-dependencies]
 # Read-only report queries of the ignored end-to-end run (tests/e2e_pipeline.rs).
 rusqlite = { version = "0.40", features = ["bundled"] }
+# The capture contract, to write a schema-valid envelope for `--register-project`.
+integration-contracts = { version = "0.1.0", path = "../../crates/integration-contracts" }

@@ -45,12 +45,18 @@ mod demo;
 extern "C" {}
 
 fn main() {
-    if std::env::args()
-        .skip(1)
-        .any(|argument| argument == "--version")
-    {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.iter().any(|argument| argument == "--version") {
         println!("xemnas {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+    if let Some(index) = arguments
+        .iter()
+        .position(|argument| argument == "--register-project")
+    {
+        std::process::exit(register_project(
+            arguments.get(index + 1).map(String::as_str),
+        ));
     }
     if let Err(error) = telemetry::init() {
         eprintln!("telemetry init failed: {error}");
@@ -1147,6 +1153,50 @@ fn analyze_capture(
                 "capture analysis failed"
             );
             Err(error.job_failure())
+        }
+    }
+}
+
+/// `--register-project <dir>`: registers a folder and drains the outbox, so the
+/// captures quarantined for it are imported without opening the window.
+///
+/// A folder that does not exist and one that is already registered both end
+/// with code 0 and a clear message: the command is safe to repeat.
+fn register_project(directory: Option<&str>) -> i32 {
+    let Some(directory) = directory else {
+        eprintln!("usage: xemnas --register-project <directory>");
+        return 2;
+    };
+    let paths = application::AppPaths::from_env();
+    let store = match SqliteStore::open(&paths.database) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("register-project: cannot open the database: {error}");
+            return 1;
+        }
+    };
+    let projects = application::projects::Projects::new(store.clone());
+    match projects.register(directory) {
+        Ok(project) => {
+            println!(
+                "registered {project_location}",
+                project_location = project.location()
+            );
+            drain_outbox(&store, &paths.outbox_dir);
+            0
+        }
+        Err(application::projects::ProjectError::AlreadyRegistered) => {
+            println!("already registered: {directory}");
+            drain_outbox(&store, &paths.outbox_dir);
+            0
+        }
+        Err(application::projects::ProjectError::InvalidLocation) => {
+            println!("folder does not exist: {directory}");
+            0
+        }
+        Err(error) => {
+            eprintln!("register-project: {error}");
+            1
         }
     }
 }
