@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -446,6 +446,174 @@ fn a_4xx_other_than_403_keeps_the_envelope_and_does_not_stall_the_session() {
     );
 
     let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+// ---- backfill: re-reads transcripts through the Stop pipeline, into the outbox.
+
+fn backfill(data_dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_xemnas-mcp"))
+        .args(["hook", "backfill"])
+        .args(args)
+        .env("XEMNAS_DATA_DIR", data_dir)
+        .env("USERPROFILE", home)
+        .env_remove("XEMNAS_OUTBOX_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .expect("backfill")
+}
+
+/// Two substantive turns, written under `<home>/.claude/projects`, idle for 20 minutes.
+fn backfill_transcript(home: &Path, session: &str, cwd: &str) -> PathBuf {
+    let directory = home.join(".claude").join("projects").join("C--proj");
+    std::fs::create_dir_all(&directory).expect("projects dir");
+    let path = directory.join(format!("{session}.jsonl"));
+    let long = "uma tarefa longa o suficiente para não ser tratada como trivial pelo agrupador";
+    let lines = [
+        json!({ "type": "user", "sessionId": session, "cwd": cwd, "uuid": "b1",
+            "message": { "content": long } }),
+        json!({ "type": "assistant", "sessionId": session, "cwd": cwd, "uuid": "b1a",
+            "message": { "content": [{ "type": "text", "text": "feito" }] } }),
+        json!({ "type": "user", "sessionId": session, "cwd": cwd, "uuid": "b2",
+            "message": { "content": format!("{long} de novo") } }),
+        json!({ "type": "assistant", "sessionId": session, "cwd": cwd, "uuid": "b2a",
+            "message": { "content": [{ "type": "text", "text": "feito de novo" }] } }),
+    ];
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    std::fs::write(&path, text.join("\n") + "\n").expect("transcript");
+    let idle = SystemTime::now() - Duration::from_secs(20 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open transcript")
+        .set_modified(idle)
+        .expect("mtime");
+    path
+}
+
+fn pending_names(data_dir: &Path) -> Vec<String> {
+    std::fs::read_dir(data_dir.join("outbox").join("pending"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn backfill_dry_run_reads_and_writes_nothing() {
+    let data_dir = temporary_directory("backfill-dry");
+    let home = temporary_directory("backfill-dry-home");
+    let cwd = temporary_directory("backfill-dry-project");
+    backfill_transcript(
+        &home,
+        "sess-backfill",
+        &cwd.to_string_lossy().replace('\\', "/"),
+    );
+
+    let output = backfill(&data_dir, &home, &["--since", "2026-01-01"]);
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("dry-run"),
+        "no apply in the report: {stdout}"
+    );
+    assert!(
+        stdout.contains("envelopes built: 2"),
+        "both turns are read: {stdout}"
+    );
+    assert!(!data_dir.join("outbox").join("pending").exists());
+    assert!(pending_names(&data_dir).is_empty());
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn backfill_apply_is_idempotent_and_respects_the_checkpoint() {
+    let data_dir = temporary_directory("backfill-apply");
+    let home = temporary_directory("backfill-apply-home");
+    let cwd = temporary_directory("backfill-apply-project");
+    backfill_transcript(
+        &home,
+        "sess-backfill",
+        &cwd.to_string_lossy().replace('\\', "/"),
+    );
+
+    let first = backfill(&data_dir, &home, &["--since", "2026-01-01", "--apply"]);
+    assert!(first.status.success());
+    assert_eq!(pending_names(&data_dir).len(), 2);
+
+    let checkpoint = data_dir
+        .join("adapter")
+        .join("claude-code")
+        .join("sess-backfill.json");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(checkpoint).expect("checkpoint"))
+            .expect("json");
+    assert_eq!(saved["last_prompt_uuid"], json!("b2"));
+
+    let second = backfill(&data_dir, &home, &["--since", "2026-01-01", "--apply"]);
+    assert!(second.status.success());
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        stdout.contains("envelopes built: 0"),
+        "the checkpoint is respected: {stdout}"
+    );
+    assert_eq!(pending_names(&data_dir).len(), 2, "nothing is duplicated");
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn backfill_rejected_dir_keeps_only_the_named_envelopes() {
+    let data_dir = temporary_directory("backfill-rejected");
+    let home = temporary_directory("backfill-rejected-home");
+    let cwd = temporary_directory("backfill-rejected-project");
+    backfill_transcript(
+        &home,
+        "sess-backfill",
+        &cwd.to_string_lossy().replace('\\', "/"),
+    );
+    let applied = backfill(&data_dir, &home, &["--since", "2026-01-01", "--apply"]);
+    assert!(applied.status.success());
+    let names = pending_names(&data_dir);
+    assert_eq!(names.len(), 2);
+    let kept = names[0].clone();
+
+    let rejected = temporary_directory("backfill-rejected-dir");
+    std::fs::write(
+        rejected.join(&kept),
+        json!({ "filename": kept, "code": "project_not_registered" }).to_string(),
+    )
+    .expect("diagnostic");
+    let fresh = temporary_directory("backfill-rejected-fresh");
+    let rejected_arg = rejected.to_string_lossy().to_string();
+
+    let dry = backfill(&fresh, &home, &["--rejected-dir", &rejected_arg]);
+    assert!(dry.status.success());
+    let stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        stdout.contains("envelopes matched: 1"),
+        "only the named envelope matches: {stdout}"
+    );
+    assert!(pending_names(&fresh).is_empty(), "dry-run writes nothing");
+
+    let args = ["--rejected-dir", rejected_arg.as_str(), "--apply"];
+    assert!(backfill(&fresh, &home, &args).status.success());
+    assert_eq!(pending_names(&fresh), vec![kept.clone()]);
+    assert!(backfill(&fresh, &home, &args).status.success());
+    assert_eq!(
+        pending_names(&fresh),
+        vec![kept],
+        "no duplicate on a second run"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&rejected);
+    let _ = std::fs::remove_dir_all(&fresh);
 }
 
 // ---- Sessions whose cwd is not a repository (OpenBot agents edit other repos by absolute path).

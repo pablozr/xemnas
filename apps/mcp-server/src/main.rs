@@ -11,7 +11,11 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.first().map(String::as_str) {
         Some("hook") => {
-            xemnas_mcp::hook::run(arguments.get(1).map(String::as_str).unwrap_or_default());
+            let subcommand = arguments.get(1).map(String::as_str).unwrap_or_default();
+            if subcommand == "backfill" {
+                std::process::exit(xemnas_mcp::hook::backfill::run(&arguments[2..]));
+            }
+            xemnas_mcp::hook::run(subcommand);
             return;
         }
         Some("install-hooks") => {

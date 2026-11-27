@@ -6,6 +6,7 @@
 //! nothing on failure and writes at most one sanitized line (ids and counts,
 //! never prompt or content text) to stderr.
 
+pub mod backfill;
 pub mod deliver;
 pub mod envelope;
 pub mod prompt;
