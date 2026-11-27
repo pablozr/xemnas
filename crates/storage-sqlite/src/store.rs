@@ -216,6 +216,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 53,
         sql: include_str!("migrations/0053_context_requests.sql"),
     },
+    Migration {
+        version: 54,
+        sql: include_str!("migrations/0054_agent_queries_injected_before.sql"),
+    },
 ];
 
 /// Schema version this build migrates to: the last embedded migration.

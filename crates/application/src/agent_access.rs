@@ -88,6 +88,16 @@ pub trait AgentStore {
 
     /// Logs one agent query (never its text, reference or path).
     fn record_agent_query(&self, query: &AgentQuery) -> Result<(), AgentAccessError>;
+
+    /// Whether `decision_id` was delivered by a context injection at or after
+    /// `since`. Stores that do not keep the audit say no.
+    fn decision_injected_since(
+        &self,
+        _decision_id: &str,
+        _since: &str,
+    ) -> Result<bool, AgentAccessError> {
+        Ok(false)
+    }
 }
 
 /// Which agent tool was called.
@@ -150,6 +160,9 @@ pub struct AgentQuery {
     pub chars: usize,
     /// RFC 3339 UTC time of the query.
     pub created_at: String,
+    /// Whether the decision had been injected in the previous 24 hours; `None`
+    /// for other tools and outcomes.
+    pub injected_before: Option<bool>,
 }
 
 /// Object-safe entry point for the local API.
@@ -224,17 +237,37 @@ where
         let id = match (matches.next(), matches.next()) {
             (Some(id), None) => id,
             (None, _) => {
-                self.record(&project, AgentTool::Decision, AgentOutcome::NotFound, 0)?;
+                self.record(
+                    &project,
+                    AgentTool::Decision,
+                    AgentOutcome::NotFound,
+                    0,
+                    None,
+                )?;
                 return Err(AgentAccessError::NotFound);
             }
             (Some(_), Some(_)) => {
-                self.record(&project, AgentTool::Decision, AgentOutcome::Ambiguous, 0)?;
+                self.record(
+                    &project,
+                    AgentTool::Decision,
+                    AgentOutcome::Ambiguous,
+                    0,
+                    None,
+                )?;
                 return Err(AgentAccessError::Ambiguous);
             }
         };
         let text = self.render_decision(&project, id)?;
         let chars = text.chars().count();
-        self.record(&project, AgentTool::Decision, AgentOutcome::Answered, chars)?;
+        let since = crate::clock::add_hours(&crate::clock::now_rfc3339(), -24).unwrap_or_default();
+        let injected = self.store.decision_injected_since(id, &since)?;
+        self.record(
+            &project,
+            AgentTool::Decision,
+            AgentOutcome::Answered,
+            chars,
+            Some(injected),
+        )?;
         Ok(text)
     }
 
@@ -244,6 +277,7 @@ where
         tool: AgentTool,
         outcome: AgentOutcome,
         chars: usize,
+        injected_before: Option<bool>,
     ) -> Result<(), AgentAccessError> {
         self.store.record_agent_query(&AgentQuery {
             project_id: project_id.to_string(),
@@ -251,6 +285,7 @@ where
             outcome,
             chars,
             created_at: crate::clock::now_rfc3339(),
+            injected_before,
         })
     }
 
@@ -336,7 +371,7 @@ where
             Some(text) => (AgentOutcome::Answered, text.chars().count()),
             None => (AgentOutcome::Empty, 0),
         };
-        self.record(&project, tool, outcome, chars)?;
+        self.record(&project, tool, outcome, chars, None)?;
         Ok(text)
     }
 
