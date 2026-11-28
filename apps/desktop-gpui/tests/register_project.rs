@@ -6,10 +6,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use integration_contracts::capture::{
-    artifact_fingerprint, ArtifactKind, CaptureEnvelope, CaptureSource, ProjectRef, SourceArtifact,
-};
-use serde_json::Map;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 fn temporary_directory(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -27,30 +25,32 @@ fn temporary_directory(tag: &str) -> PathBuf {
     directory
 }
 
-fn envelope(project: &Path) -> CaptureEnvelope {
+fn envelope(project: &Path) -> Value {
     let content = "conteudo de teste do registro";
-    CaptureEnvelope {
-        schema_version: 1,
-        capture_id: "018f2d3c-4b5a-7c6d-8e9f-000000000001".to_string(),
-        idempotency_key: "register-project-key".to_string(),
-        source: CaptureSource {
-            adapter: "claude-code".to_string(),
-            adapter_version: "0.0.0".to_string(),
-            session_id: "session-1".to_string(),
-            message_id: "message-1".to_string(),
+    let fingerprint: String = Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    json!({
+        "schema_version": 1,
+        "capture_id": "018f2d3c-4b5a-7c6d-8e9f-000000000001",
+        "idempotency_key": "register-project-key",
+        "source": {
+            "adapter": "claude-code",
+            "adapter_version": "0.0.0",
+            "session_id": "session-1",
+            "message_id": "message-1",
         },
-        project: ProjectRef {
-            canonical_path: project.to_string_lossy().replace('\\', "/"),
-        },
-        observed_at: "2026-01-01T00:00:00Z".to_string(),
-        artifacts: vec![SourceArtifact {
-            artifact_id: "018f2d3c-4b5a-7c6d-8e9f-000000000101".to_string(),
-            kind: ArtifactKind::UserText,
-            content: content.to_string(),
-            metadata: Map::new(),
-            fingerprint: artifact_fingerprint(content),
+        "project": { "canonical_path": project.to_string_lossy().replace('\\', "/") },
+        "observed_at": "2026-01-01T00:00:00Z",
+        "artifacts": [{
+            "artifact_id": "018f2d3c-4b5a-7c6d-8e9f-000000000101",
+            "kind": "user_text",
+            "content": content,
+            "metadata": {},
+            "fingerprint": fingerprint,
         }],
-    }
+    })
 }
 
 fn xemnas(data_dir: &Path, args: &[&str]) -> Output {
