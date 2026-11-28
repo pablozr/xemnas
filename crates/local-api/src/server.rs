@@ -72,6 +72,9 @@ struct AppState {
 /// Asks the resident process to show its window (ADR-0019).
 pub type ShowWindow = Arc<dyn Fn() + Send + Sync>;
 
+/// Registers a folder in the resident process and returns a clear message.
+pub type RegisterProject = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
 /// Use cases whose routes exist only when they are set.
 #[derive(Clone, Default)]
 pub struct OptionalServices {
@@ -81,6 +84,8 @@ pub struct OptionalServices {
     pub agent: Option<Arc<dyn AgentApi>>,
     /// Shows the window of a resident process: `POST /v1/app/show`.
     pub show: Option<ShowWindow>,
+    /// Registers a folder and drains its quarantine: `POST /v1/projects`.
+    pub register_project: Option<RegisterProject>,
 }
 
 /// Builds the router with the capture endpoints only.
@@ -110,6 +115,9 @@ pub fn router_with_services(
     }
     if services.show.is_some() {
         routes = routes.route("/v1/app/show", post(show_app));
+    }
+    if services.register_project.is_some() {
+        routes = routes.route("/v1/projects", post(register_project));
     }
     let state = AppState {
         api,
@@ -354,7 +362,34 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         "context": state.services.context.is_some(),
         "agent": state.services.agent.is_some(),
         "app_show": state.services.show.is_some(),
+        "register_project": state.services.register_project.is_some(),
     }))
+}
+
+/// Body of `POST /v1/projects`.
+#[derive(Debug, Deserialize)]
+struct RegisterBody {
+    directory: String,
+}
+
+/// Registers a folder in the resident process; the CLI delegates here when
+/// another instance owns the database.
+async fn register_project(
+    State(state): State<AppState>,
+    payload: Result<Json<RegisterBody>, JsonRejection>,
+) -> Response {
+    let Some(register) = state.services.register_project.clone() else {
+        return ApiError::NotFound.into_response();
+    };
+    let Ok(Json(body)) = payload else {
+        return ApiError::BadRequest.into_response();
+    };
+    match register(body.directory.trim()) {
+        Ok(message) => Json(json!({ "message": message })).into_response(),
+        Err(message) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+        }
+    }
 }
 
 /// Asks the resident process to show its window; a second launch uses it.

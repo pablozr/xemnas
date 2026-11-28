@@ -864,6 +864,43 @@ fn the_resident_show_route_calls_the_service_and_requires_the_token() {
 }
 
 #[test]
+fn the_register_route_delegates_and_requires_the_token() {
+    let root = temporary_directory("app-register");
+    let store = SqliteStore::open(root.join("app.db")).expect("open store");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorder = calls.clone();
+    let api: Arc<dyn CaptureApi> = Arc::new(CaptureIngest::new(store.clone()));
+    let mut config = ApiServerConfig::new(api, root.clone());
+    config.services.register_project = Some(Arc::new(move |directory: &str| {
+        recorder.lock().expect("lock").push(directory.to_string());
+        Ok(format!("registered {directory}"))
+    }));
+    let server = ApiServer::start(config).expect("start local api");
+    let body = json!({ "directory": "C:/work/proj" }).to_string();
+
+    let (status, raw) = post(
+        &server,
+        "/v1/projects",
+        Some(server.token()),
+        None,
+        None,
+        body.as_bytes(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).expect("json")["message"],
+        json!("registered C:/work/proj")
+    );
+    assert_eq!(
+        calls.lock().expect("lock").as_slice(),
+        ["C:/work/proj".to_string()]
+    );
+
+    let (status, _) = post(&server, "/v1/projects", None, None, None, body.as_bytes());
+    assert_eq!(status, 401);
+}
+
+#[test]
 fn health_capabilities_and_receipt_lookup_shapes() {
     let root = temporary_directory("shapes");
     let store = SqliteStore::open(root.join("app.db")).expect("open store");

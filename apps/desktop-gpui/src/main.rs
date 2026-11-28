@@ -493,6 +493,28 @@ fn main() {
     let show_window: local_api::ShowWindow = std::sync::Arc::new(move || {
         let _ = show_tx.send(());
     });
+    // A second launch with `--register-project` delegates here, so only the
+    // resident process ever writes the database.
+    let register_service: local_api::RegisterProject = {
+        let store = store.clone();
+        let outbox = paths.outbox_dir.clone();
+        std::sync::Arc::new(move |directory: &str| {
+            let projects = application::projects::Projects::new(store.clone());
+            match projects.register(directory) {
+                Ok(project) => {
+                    drain_outbox(&store, &outbox);
+                    Ok(format!("registered {}", project.location()))
+                }
+                Err(application::projects::ProjectError::AlreadyRegistered) => {
+                    Ok(format!("already registered: {directory}"))
+                }
+                Err(application::projects::ProjectError::InvalidLocation) => {
+                    Ok(format!("folder does not exist: {directory}"))
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    };
 
     // The local API shares the process lifetime: it runs on its own Tokio
     // runtime thread beside the jobs worker, and a startup failure is logged
@@ -503,6 +525,7 @@ fn main() {
         &paths.runtime_dir,
         routing.clone(),
         Some(show_window),
+        Some(register_service),
     ) {
         Ok(api) => Some(api),
         Err(error) => {
@@ -1235,6 +1258,29 @@ fn register_project(directory: Option<&str>) -> i32 {
         return 2;
     };
     let paths = application::AppPaths::from_env();
+    // With the resident process alive, only it may touch the database: the
+    // command asks it through `/v1/projects` instead of opening a second store.
+    match acquire_instance_lock(&paths.runtime_dir) {
+        Ok(Some(_lock)) => register_project_direct(&paths, directory),
+        Ok(None) => match register_running_instance(&paths.runtime_dir, directory) {
+            Ok(message) => {
+                println!("{message}");
+                0
+            }
+            Err(message) => {
+                eprintln!("register-project: {message}");
+                1
+            }
+        },
+        Err(error) => {
+            eprintln!("register-project: {error}");
+            1
+        }
+    }
+}
+
+/// Registers directly in this process; the caller holds the instance lock.
+fn register_project_direct(paths: &application::AppPaths, directory: &str) -> i32 {
     let store = match SqliteStore::open(&paths.database) {
         Ok(store) => store,
         Err(error) => {
@@ -1265,6 +1311,45 @@ fn register_project(directory: Option<&str>) -> i32 {
             eprintln!("register-project: {error}");
             1
         }
+    }
+}
+
+/// Delegates a registration to the resident process's `/v1/projects` route.
+fn register_running_instance(
+    runtime_dir: &std::path::Path,
+    directory: &str,
+) -> Result<String, String> {
+    let read = |name: &str| {
+        std::fs::read_to_string(runtime_dir.join(name)).map_err(|error| error.to_string())
+    };
+    let discovery: serde_json::Value =
+        serde_json::from_str(&read("discovery.json")?).map_err(|error| error.to_string())?;
+    let port = discovery["port"]
+        .as_u64()
+        .ok_or_else(|| "discovery.json has no port".to_string())?;
+    let token = read("api-token")?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/projects"))
+        .bearer_auth(token.trim())
+        .json(&serde_json::json!({ "directory": directory }))
+        .send()
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let body: serde_json::Value = response.json().unwrap_or_default();
+    if status.is_success() {
+        body["message"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "unexpected response from the running app".to_string())
+    } else {
+        Err(body["error"]
+            .as_str()
+            .unwrap_or("the running app refused the folder")
+            .to_string())
     }
 }
 
@@ -1316,6 +1401,7 @@ fn start_local_api(
     runtime_dir: &std::path::Path,
     routing: Arc<application::context_routing::RoutingLookup>,
     show: Option<local_api::ShowWindow>,
+    register_project: Option<local_api::RegisterProject>,
 ) -> Result<local_api::RunningApi, local_api::ApiServerError> {
     let use_case = std::sync::Arc::new(application::captures::CaptureIngest::new(store.clone()));
     let mut config = local_api::ApiServerConfig::new(use_case, runtime_dir);
@@ -1327,6 +1413,7 @@ fn start_local_api(
         application::agent_access::AgentAccess::new(store).with_routing(Some(routing)),
     ));
     config.services.show = show;
+    config.services.register_project = register_project;
     local_api::ApiServer::start(config)
 }
 

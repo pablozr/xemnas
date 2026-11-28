@@ -2,8 +2,9 @@
 //! closed.
 //!
 //! A capture refused with any other 4xx is kept intact in `refused/` by the
-//! hook, with a `.diag.json` beside it: the drain only counts that folder and
-//! never deletes it. Diagnostics in `rejected/` may carry `canonical_path` and
+//! hook, with a `.diag.json` beside it. The drain counts that folder and
+//! expires items older than [`DEFAULT_REFUSED_RETENTION`] (90 days), long
+//! enough to recover from. Diagnostics in `rejected/` may carry `canonical_path` and
 //! `project_candidate` so a lost capture names where it came from; the dogfood
 //! report still reads only `code`.
 
@@ -49,6 +50,10 @@ pub const QUARANTINE_CAP_PER_ROOT: usize = 2000;
 /// dogfood week, short enough that diagnostics cannot pile up forever.
 pub const DEFAULT_REJECTED_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// Default retention of intact envelopes in `refused/`: the user's work, kept
+/// much longer than the diagnostics.
+pub const DEFAULT_REFUSED_RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
 /// Retention and retry bounds for one drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainPolicy {
@@ -56,6 +61,8 @@ pub struct DrainPolicy {
     pub accepted_retention: Duration,
     /// Age after which `rejected/` diagnostics are removed.
     pub rejected_retention: Duration,
+    /// Age after which intact envelopes in `refused/` are removed.
+    pub refused_retention: Duration,
 }
 
 impl DrainPolicy {
@@ -64,6 +71,7 @@ impl DrainPolicy {
         Self {
             accepted_retention,
             rejected_retention: DEFAULT_REJECTED_RETENTION,
+            refused_retention: DEFAULT_REFUSED_RETENTION,
         }
     }
 }
@@ -106,6 +114,8 @@ pub struct DrainReport {
     pub pruned: usize,
     /// Rejected diagnostics removed by retention.
     pub pruned_rejected: usize,
+    /// Refused envelopes (and their diagnostics) removed by retention.
+    pub pruned_refused: usize,
     /// Captures waiting in `unregistered/` after this pass.
     pub quarantined: usize,
     /// Quarantined captures per root, most first. Counts only, no content.
@@ -304,6 +314,11 @@ pub fn drain_with(
     report.pruned = prune_older(&accepted_dir, policy.accepted_retention, &accepted_now)?;
     report.pruned_rejected =
         prune_older(&rejected_dir, policy.rejected_retention, &BTreeSet::new())?;
+    let refused_dir = root.join(REFUSED);
+    if refused_dir.is_dir() {
+        report.pruned_refused =
+            prune_older(&refused_dir, policy.refused_retention, &BTreeSet::new())?;
+    }
     report.refused = count_refused(root)?;
     Ok(report)
 }
@@ -1220,6 +1235,32 @@ mod tests {
         assert!(refused.join("a.json").exists());
         assert!(refused.join("a.diag.json").exists());
         assert!(!root.join("pending").join("a.json").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refused_envelopes_expire_after_ninety_days() {
+        let root = temporary_directory("refused-retention");
+        let refused = root.join("refused");
+        fs::create_dir_all(&refused).expect("refused dir");
+        let old = refused.join("old.json");
+        let old_diag = refused.join("old.diag.json");
+        let recent = refused.join("recent.json");
+        for path in [&old, &old_diag, &recent] {
+            fs::write(path, "{}").expect("write");
+        }
+        let old_time =
+            SystemTime::now() - super::DEFAULT_REFUSED_RETENTION - Duration::from_secs(86_400);
+        for path in [&old, &old_diag] {
+            set_mtime(path, old_time);
+        }
+
+        let report = drain(&root, &AcceptingApi::default(), RETENTION).expect("drain");
+        assert_eq!(report.pruned_refused, 2);
+        assert!(!old.exists(), "the old envelope is removed");
+        assert!(!old_diag.exists(), "its diagnostic goes with it");
+        assert!(recent.exists(), "a recent envelope stays");
 
         let _ = fs::remove_dir_all(&root);
     }
