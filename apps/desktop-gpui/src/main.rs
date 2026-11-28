@@ -539,10 +539,10 @@ fn main() {
             provider_ports(&chatgpt),
             Some(store),
             environment.clone(),
-            settings,
+            settings.clone(),
         );
-        let overview = overview_api(ai_settings(&paths.ai_profile), chatgpt.clone());
-        let reviewer = review_api(ai_settings(&paths.ai_profile), chatgpt.clone());
+        let overview = overview_api(settings.clone(), chatgpt.clone());
+        let reviewer = review_api(settings, chatgpt.clone());
         let judge = judge.clone();
         let approvals: ApprovalsFactory = Box::new(move |_| judge.clone());
         run_shell_mode(

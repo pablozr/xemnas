@@ -118,16 +118,9 @@ fn backfill_rejected(directory: &Path, apply: bool) -> i32 {
             }
             report.matched += 1;
             report.matched_names.insert(name);
-            *report.by_root.entry(built.root).or_insert(0) += 1;
-            if apply {
-                if let Err(error) = deliver::write_envelope(&pending, &built.envelope) {
-                    eprintln!(
-                        "backfill: cannot write {}: {error}",
-                        built.envelope.idempotency_key
-                    );
-                    return 2;
-                }
-                report.written += 1;
+            *report.by_root.entry(built.root.clone()).or_insert(0) += 1;
+            if let Err(code) = write_built(&pending, &built, apply, &mut report) {
+                return code;
             }
         }
     }
@@ -190,16 +183,9 @@ fn backfill_since(date: &str, apply: bool) -> i32 {
         let turns: Vec<Turn> = groups.into_iter().map(|group| group.turn).collect();
         for built in envelopes(&session, &cwd, &turns) {
             report.built += 1;
-            *report.by_root.entry(built.root).or_insert(0) += 1;
-            if apply {
-                if let Err(error) = deliver::write_envelope(&pending, &built.envelope) {
-                    eprintln!(
-                        "backfill: cannot write {}: {error}",
-                        built.envelope.idempotency_key
-                    );
-                    return 2;
-                }
-                report.written += 1;
+            *report.by_root.entry(built.root.clone()).or_insert(0) += 1;
+            if let Err(code) = write_built(&pending, &built, apply, &mut report) {
+                return code;
             }
         }
         if apply {
@@ -214,6 +200,22 @@ fn backfill_since(date: &str, apply: bool) -> i32 {
     report.matched = report.built;
     print_report(&report, apply, false);
     0
+}
+
+/// Writes one envelope to `pending/` in apply mode; the exit code on failure.
+fn write_built(pending: &Path, built: &Built, apply: bool, report: &mut Report) -> Result<(), i32> {
+    if !apply {
+        return Ok(());
+    }
+    deliver::write_envelope(pending, &built.envelope).map_err(|error| {
+        eprintln!(
+            "backfill: cannot write {}: {error}",
+            built.envelope.idempotency_key
+        );
+        2
+    })?;
+    report.written += 1;
+    Ok(())
 }
 
 /// Builds one envelope per turn group, resolving the root like `Stop` does.
@@ -281,12 +283,19 @@ fn rejected_names(directory: &Path) -> std::io::Result<BTreeSet<String>> {
     Ok(names)
 }
 
-/// Every `*.jsonl` under `~/.claude/projects`, without the `subagents/` trees.
+/// Every `*.jsonl` under the Claude Code projects folder, without `subagents/`.
+/// Honours `CLAUDE_CONFIG_DIR`, like `install-hooks`.
 fn transcripts() -> Option<Vec<PathBuf>> {
-    let home = std::env::var_os("USERPROFILE")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))?;
-    let root = PathBuf::from(home).join(".claude").join("projects");
+    let root = if let Some(config) =
+        std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+    {
+        PathBuf::from(config).join("projects")
+    } else {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))?;
+        PathBuf::from(home).join(".claude").join("projects")
+    };
     let mut files = Vec::new();
     collect(&root, &mut files);
     files.sort();

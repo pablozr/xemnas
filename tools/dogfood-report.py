@@ -308,9 +308,8 @@ def oldest_pending(files, tz):
         stamp = read_json(path).get("observed_at")
         day = day_of(stamp, tz) if isinstance(stamp, str) else None
         if day is None:
-            try:
-                day = datetime.fromtimestamp(path.stat().st_mtime, tz).date().isoformat()
-            except OSError:
+            day = mtime_day(path, tz)
+            if day is None:
                 continue
         dates.append(day)
     return min(dates) if dates else None
@@ -423,18 +422,18 @@ def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
                 stop["failed"],
             ),
         ]
-    totals, omitted = request_totals(db, since)
-    if totals:
+    requests, omitted = request_totals(db, since)
+    if requests:
         lines += [
             "",
             "Pedidos de contexto: injetados={}, sem correspondência={}, "
             "já entregues={}, desligado={}, não registrado={}; omitidos: "
             "orçamento={}, já entregues={}.".format(
-                totals["injected"],
-                totals["no_match"],
-                totals["all_delivered"],
-                totals["disabled"],
-                totals["unregistered"],
+                requests["injected"],
+                requests["no_match"],
+                requests["all_delivered"],
+                requests["disabled"],
+                requests["unregistered"],
                 omitted[0],
                 omitted[1],
             ),
@@ -535,7 +534,8 @@ def refused_in_window(outbox, since):
     """Intact envelopes the app refused inside the window (count only)."""
     if outbox is None:
         return 0
-    cutoff = datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp()
+    stamp = parse(since)
+    cutoff = stamp.timestamp() if stamp else 0
     count = 0
     for path in outbox_files(outbox, "refused"):
         if path.name.endswith(".diag.json"):

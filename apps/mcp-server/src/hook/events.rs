@@ -25,7 +25,7 @@ pub fn directory(data_dir: &Path) -> PathBuf {
 pub fn record_prompt(data_dir: &Path, outcome: &str, ms: u128) {
     let line = format!(
         "{{\"h\":\"prompt\",\"o\":\"{}\",\"ms\":{}}}",
-        escape(outcome),
+        sanitize_outcome(outcome),
         ms
     );
     append(data_dir, &line);
@@ -38,7 +38,7 @@ pub fn record_stop(data_dir: &Path, outcome: &str, count: usize) {
     }
     let line = format!(
         "{{\"h\":\"stop\",\"o\":\"{}\",\"n\":{}}}",
-        escape(outcome),
+        sanitize_outcome(outcome),
         count
     );
     append(data_dir, &line);
@@ -83,7 +83,7 @@ fn try_append(data_dir: &Path, line: &str) -> std::io::Result<()> {
 }
 
 /// Keeps the outcome inside the fixed vocabulary of the JSONL line.
-fn escape(outcome: &str) -> String {
+fn sanitize_outcome(outcome: &str) -> String {
     outcome
         .chars()
         .filter(|character| character.is_ascii_alphanumeric() || *character == '_')

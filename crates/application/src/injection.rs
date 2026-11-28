@@ -456,8 +456,8 @@ where
             .store
             .observation_corrections(session, &project.id, delivery)
             .map_err(|error| ContextError::Storage(error.to_string()))?;
-        let considered =
-            pack.decisions.len() + pack.claims.len() + pack.observations.len() + corrections.len();
+        let pack_items = pack.decisions.len() + pack.claims.len() + pack.observations.len();
+        let considered = pack_items + corrections.len();
         let omitted_delivered = pack
             .decisions
             .iter()
@@ -473,19 +473,7 @@ where
                 .iter()
                 .filter(|item| observed.contains(&observation_delivery(&item.record)))
                 .count();
-        let all_delivered = considered > 0
-            && pack
-                .decisions
-                .iter()
-                .all(|decision| delivered.contains(&decision_item(decision)))
-            && pack
-                .claims
-                .iter()
-                .all(|claim| delivered.contains(&claim_item(claim)))
-            && pack
-                .observations
-                .iter()
-                .all(|item| observed.contains(&observation_delivery(&item.record)));
+        let all_delivered = pack_items > 0 && omitted_delivered == pack_items;
         let Some(block) =
             render_session_compact(&pack, budget, &delivered, &observed, &corrections)
         else {
