@@ -197,7 +197,7 @@ pub(crate) fn store() -> Result<SqliteStore, Box<dyn std::error::Error>> {
                 ),
                 dedup_hash: format!("demo-{project}-{index}"),
                 created_at: timestamp.clone(),
-                updated_at: timestamp,
+                updated_at: timestamp.clone(),
                 kind: "decision".to_string(),
                 qualifiers: serde_json::to_string(&vec![
                     application::qualifiers::KnowledgeQualifier {
@@ -260,6 +260,10 @@ pub(crate) fn store() -> Result<SqliteStore, Box<dyn std::error::Error>> {
                     ..Default::default()
                 })?;
             }
+            // The review flow stamps the confirmation at the current instant;
+            // the demo carries the spread stamp into the decision, so the
+            // index shows varied dates (§5).
+            store.backdate_decision(&promoted.decision_id, &timestamp)?;
         }
     }
     seed_map(&store)?;
