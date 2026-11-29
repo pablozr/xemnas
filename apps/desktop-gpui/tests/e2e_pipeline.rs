@@ -305,7 +305,6 @@ fn dump(report: &mut Report, connection: &rusqlite::Connection, title: &str, sql
     };
     let names: Vec<String> = statement
         .column_names()
-        .iter()
         .map(|name| name.to_string())
         .collect();
     let rows = statement
