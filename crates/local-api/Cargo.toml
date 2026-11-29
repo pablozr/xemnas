@@ -22,7 +22,7 @@ uuid = { version = "1", features = ["v7"] }
 # stays storage-agnostic.
 storage-sqlite = { version = "0.1.0", path = "../storage-sqlite" }
 # Direct SQL assertions on the store the use case wrote to.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Captures the subscriber output to prove the token never reaches a log.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Recomputes artifact fingerprints in the ingest assertions.

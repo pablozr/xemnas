@@ -396,9 +396,9 @@ fn p95_ms() -> f64 {
 /// qualifiers). Raise it only with a reason.
 const AVG_TOKENS_CEILING: usize = 75;
 
-/// Same slack as the context pack gate.
-// The shared Windows runner measures ~21 ms p95 for the same seed, while the
-// hook budget is 300 ms; 30 ms keeps the alarm without flaking on CI noise.
+// The gate is 30 ms against a 300 ms hook budget: the shared Windows runner
+// measures ~21 ms p95 for the same seed, so 30 ms keeps the alarm without
+// flaking on CI noise.
 const PREPARE_P95_CEILING_MS: f64 = 30.0;
 
 #[test]

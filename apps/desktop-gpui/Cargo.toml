@@ -51,7 +51,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 
 [dev-dependencies]
 # Read-only report queries of the ignored end-to-end run (tests/e2e_pipeline.rs).
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # The envelope fingerprint for the `--register-project` test (ARCH-001 keeps
 # the capture contract out of this crate).
 sha2 = "0.10"
