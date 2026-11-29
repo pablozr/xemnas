@@ -1133,14 +1133,13 @@ where
                 kind: ItemKind::Candidate,
                 id: candidate.id.clone(),
                 title: candidate.question.clone(),
-                text: format!(
-                    "[{kind}] Question: {} | Choice: {} | Why: {} | Extractor confidence: \
-                     {:.0}% | Sources: {}",
-                    clip(&candidate.question, 200),
-                    clip(&candidate.choice, 200),
-                    clip(&candidate.rationale, SENT_CHARS),
-                    candidate.confidence * 100.0,
-                    sources(&candidate)
+                text: judge_candidate_text(
+                    kind,
+                    &candidate.question,
+                    &candidate.choice,
+                    &candidate.rationale,
+                    candidate.confidence,
+                    &sources(&candidate).to_string(),
                 ),
                 waiting_since: candidate.created_at.clone(),
                 triage,
@@ -1207,12 +1206,11 @@ where
                 kind: ItemKind::Claim,
                 id: record.suggestion_id.clone(),
                 title: record.statement.clone(),
-                text: format!(
-                    "[context {}] {} | Quote: {} | From decision: {}",
+                text: judge_claim_text(
                     record.kind.as_str(),
-                    clip(&record.statement, 200),
-                    clip(&record.quote, SENT_CHARS),
-                    clip(&view.decision_question, 160)
+                    &record.statement,
+                    &record.quote,
+                    &view.decision_question,
                 ),
                 waiting_since: record.created_at.clone(),
                 triage: Triage::Ask,
@@ -2434,6 +2432,37 @@ mod tests {
             assert!(prompt.contains("output language named on the first line"));
             assert!(!prompt.contains("language of the item"));
         }
+    }
+
+    /// The production queue builds every judge text through these helpers, so
+    /// their wording is what the judge has always seen.
+    #[test]
+    fn the_shared_judge_text_helpers_keep_the_wording_the_judge_knows() {
+        assert_eq!(
+            judge_candidate_text(
+                "decision",
+                "Como fazer cache da API?",
+                "Cache em memória",
+                "Menos idas ao disco",
+                0.9,
+                "2",
+            ),
+            "[decision] Question: Como fazer cache da API? | Choice: Cache em memória | Why: \
+             Menos idas ao disco | Extractor confidence: 90% | Sources: 2"
+        );
+        assert_eq!(
+            judge_claim_text(
+                "convention",
+                "Usar vírgula serial",
+                "Prefiro citar o estilo",
+                "Qual estilo adotar?",
+            ),
+            "[context convention] Usar vírgula serial | Quote: Prefiro citar o estilo | From \
+             decision: Qual estilo adotar?"
+        );
+        let long = "palavra ".repeat(60);
+        let clipped = judge_candidate_text("rule", &long, "b", "c", 0.5, "1");
+        assert!(clipped.contains("… | Choice: b | "), "{clipped}");
     }
 
     /// A `\` that ends a line inside a prompt literal swallows the newline and the

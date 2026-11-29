@@ -516,7 +516,7 @@ fn live_judge_agreement() {
                 .map(|base| PathBuf::from(base).join("xemnas").join("evals").join("e1"))
         })
     {
-        let run = dir.join("runs").join("haiku").join(&version);
+        let run = dir.join("runs").join(&profile.model).join(&version);
         let _ = std::fs::create_dir_all(&run);
         let mut body = String::new();
         for (item_id, verdict) in &answers {

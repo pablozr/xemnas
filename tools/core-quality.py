@@ -49,6 +49,17 @@ GATES = [
     ('judge eval', 'application', 'test:extraction_eval', 'judge_eval_gate', True),
 ]
 
+
+def evals_dir():
+    """The E1/E2 gold set on the user's disk. `XEMNAS_EVALS_DIR` is the name the
+    docs and the Rust gate use; `XEMNAS_EVAL_DIR` stays as its older name."""
+    return (
+        os.environ.get('XEMNAS_EVALS_DIR')
+        or os.environ.get('XEMNAS_EVAL_DIR')
+        or os.path.join(os.environ.get('LOCALAPPDATA', ''), 'xemnas', 'evals', 'e1')
+    )
+
+
 # Gates that need a fixture generated once by a live model (never in CI):
 # skipped, not failed, until the file exists. The gate test is #[ignore]d until
 # then; when the fixture is committed, remove that attribute and the `True`
@@ -57,14 +68,8 @@ NEEDS_FIXTURE = {
     'ai link proposals': 'crates/storage-sqlite/tests/fixtures/link_corpus_answers.json',
     # The E1/E2 gold set lives on the user's disk; a path is absolute when it
     # starts with a drive letter or a separator.
-    'extraction eval': os.path.join(
-        os.environ.get('XEMNAS_EVAL_DIR') or os.path.join(
-            os.environ.get('LOCALAPPDATA', ''), 'xemnas', 'evals', 'e1'),
-        'labels.jsonl'),
-    'judge eval': os.path.join(
-        os.environ.get('XEMNAS_EVAL_DIR') or os.path.join(
-            os.environ.get('LOCALAPPDATA', ''), 'xemnas', 'evals', 'e1'),
-        'labels.jsonl'),
+    'extraction eval': os.path.join(evals_dir(), 'labels.jsonl'),
+    'judge eval': os.path.join(evals_dir(), 'labels.jsonl'),
 }
 
 KEEP = re.compile(r'(?:^|\.\.\. )((?:gate |summary |mention |latency|refresh_|build_pack |render |observation_query ).*)')
