@@ -90,13 +90,13 @@ pub trait AgentStore {
     fn record_agent_query(&self, query: &AgentQuery) -> Result<(), AgentAccessError>;
 
     /// Whether `decision_id` was delivered by a context injection at or after
-    /// `since`. Stores that do not keep the audit say no.
+    /// `since`; `None` when the store does not keep the audit.
     fn decision_injected_since(
         &self,
         _decision_id: &str,
         _since: &str,
-    ) -> Result<bool, AgentAccessError> {
-        Ok(false)
+    ) -> Result<Option<bool>, AgentAccessError> {
+        Ok(None)
     }
 }
 
@@ -266,7 +266,7 @@ where
             AgentTool::Decision,
             AgentOutcome::Answered,
             chars,
-            Some(injected),
+            injected,
         )?;
         Ok(text)
     }

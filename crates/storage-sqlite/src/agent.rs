@@ -41,7 +41,7 @@ impl AgentStore for SqliteStore {
         &self,
         decision_id: &str,
         since: &str,
-    ) -> Result<bool, AgentAccessError> {
+    ) -> Result<Option<bool>, AgentAccessError> {
         let connection = self.lock();
         let exists: i64 = connection
             .query_row(
@@ -53,7 +53,7 @@ impl AgentStore for SqliteStore {
                 |row| row.get(0),
             )
             .map_err(storage_error)?;
-        Ok(exists != 0)
+        Ok(Some(exists != 0))
     }
 }
 
