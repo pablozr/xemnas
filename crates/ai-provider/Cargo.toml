@@ -26,3 +26,7 @@ thiserror = "2"
 # build script the host's Application Control policy refuses to execute, while
 # 3.6.2 uses `windows-sys 0.59` which is already built in this workspace.
 keyring = { version = "=3.6.2", features = ["windows-native"] }
+
+[dev-dependencies]
+# Read-only item rows of the live judge eval; the same bundled SQLite the store uses.
+rusqlite = { version = "0.41", features = ["bundled"] }

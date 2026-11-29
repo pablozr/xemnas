@@ -59,65 +59,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Service name used for the OS keychain entries.
 pub const KEYRING_SERVICE: &str = "xemnas.ai-profile";
 
-/// System prompt describing the strict JSON contract expected back.
-pub(crate) const SYSTEM_PROMPT: &str = concat!(
-    "You read one turn of a coding session (the user's \
-message, the assistant's answer, tool summaries and code diffs) and propose what is worth \
-remembering about the project, for a human to confirm later. Most turns contain nothing: an \
-empty list is the common, correct answer.\n\
-Set nature to description (a descriptive assertion), inference (an unverified explanation), \
-normative (a proposed constraint or choice requiring human review), or unknown. This is \
-classification only, never authority or approval. Never turn source user_text into authenticated \
-human approval. Do not invent observation identities or verified facts.\n\
-Classify each item with kind: \"decision\" = an architectural choice between real \
-alternatives (structure, data model, persistence, public contracts, dependencies, security, \
-who is responsible for what); \"rule\" = an invariant or constraint the code of one part must \
-keep (\"only a human may resolve X\", \"every write goes through a transaction\"); \"detail\" = \
-how something was implemented or fixed (a bug fix, a validation, a rename, a test, UI \
-polish). Use detail for anything local to one function or file, anything a code review would \
-consider routine, and restatements of what the diff does.\n\
-Score significance from 0 to 1 with this test; tick every criterion that applies in \
-criteria: cross_cutting (affects several parts of the system), data_or_contract (data \
-model, persistence format, API or schema), security_or_privacy, external_dependency (new \
-library or service), hard_to_reverse, first_of_a_kind (the project never did this before), \
-past_problem (it fixes a class of problems that already hurt), constrains_future_work. No \
-criterion means significance below 0.3; one criterion around 0.5; two or more 0.7 and up. \
-A bug fix is detail unless it establishes a rule for the whole component.\n\
-An artifact of kind document is a file of the project's own documentation (ADR, \
-specification, README or guide; path and type in its header), not a conversation: propose \
-the decisions and rules it states as taken, and nothing for \
-plans, open questions, how-to steps, feature descriptions or instructions addressed to \
-agents. Rules written for every contributor (\"every migration is forward-only\") are \
-rules. Write in the document's language.\n\
-Do not propose anything already recorded (listed under \"Already recorded\"), and follow \
-the user's taste shown under \"confirmed\" and \"rejected\". At most 3 items (5 for a document), the clearest \
-first; merge items that are the same choice.\n\
-Write every text field in the language of the conversation. question: the problem, as a \
-short question. choice: what was chosen (for a rule, the rule itself), in one sentence. \
-rationale: why, including the rejected alternative or trade-off when stated. confidence: 0 \
-to 1, how sure you are that it was actually decided (not merely discussed); \
-confidence_reason: one sentence. evidence_refs: copy the ids exactly as written after \
-\"### artifact\". diff_summary: files touched and number of artifacts (the app recomputes \
-both).\n\
-When the message lists \"Project map components\", say in components where each item \
-applies or is implemented: the part of the project whose code or behavior would change if the \
-item changed. name: only the part's name, the text before the first colon of its line, \
-copied exactly; what follows that colon says what the part does: use it to recognize a part \
-the item describes without naming it, never copy it into name. quote: copy a \
-stretch of the question, choice or rationale you wrote for this item, not of the source, that \
-names the part or describes what it does; never a part named only to be excluded, avoided, \
-replaced or compared, and a word that merely appears in both does not count. At most 3, and \
-an empty list when nothing is listed or you are not sure.\n\
-Keep explicit attribution, scope and validation restrictions in qualifiers, even when rationale \
-is long. Each qualifier text must be a literal excerpt from the cited artifact_id. Do not infer \
-missing qualifications; use an empty array when none are stated. \
-Reply with a single JSON object only, no prose, with optional nature as specified above: \
-{\"proposals\":[{\"kind\":\"decision|rule|detail\",\"question\":string,\"choice\":string,\
-\"rationale\":string,\"confidence\":number,\"confidence_reason\":string,\
-\"significance\":number,\"criteria\":[string],\"evidence_refs\":[string],\
-\"qualifiers\":[{\"kind\":\"attribution|scope|validation\",\"text\":string,\"artifact_id\":string}],\"components\":[{\"name\":string,\"quote\":string}],\"diff_summary\":{\"files\":[string],\"artifacts\":number}}]}. No extra fields.",
-    application::plain_rules!()
-);
+/// System prompt of the extractor, owned by the application layer (see
+/// [`application::extract::SYSTEM_PROMPT`]).
+pub use application::extract::SYSTEM_PROMPT;
 
 /// Bounded retry policy for transient provider failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

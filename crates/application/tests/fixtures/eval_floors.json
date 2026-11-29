@@ -1,0 +1,16 @@
+{
+  "extraction": {
+    "precision": 0.0,
+    "useful": 0.0,
+    "duplicate": 0.0,
+    "wrong_state": 0.0,
+    "recall": 0.0,
+    "accepted_correct_useful": 0.0,
+    "accepted_duplicate": 0.0
+  },
+  "judge": {
+    "accept_precision": 0.0,
+    "bar_rate": 0.0,
+    "human_rate": 0.0
+  }
+}

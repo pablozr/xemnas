@@ -21,6 +21,7 @@ pub mod context_settings;
 pub mod decisions;
 pub mod diagnostics;
 pub mod documents;
+pub mod evals;
 pub mod export;
 pub mod external;
 pub mod extract;

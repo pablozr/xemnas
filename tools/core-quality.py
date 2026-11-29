@@ -45,6 +45,8 @@ GATES = [
     ('observation query latency', 'storage-sqlite', 'test:observations_router_corpus', 'observation_query_latency', True),
     ('observation reconcile', 'storage-sqlite', 'test:observation_reconcile', '', False),
     ('document watch', 'storage-sqlite', 'test:document_watch', '', False),
+    ('extraction eval', 'application', 'test:extraction_eval', 'extraction_eval_gate', True),
+    ('judge eval', 'application', 'test:extraction_eval', 'judge_eval_gate', True),
 ]
 
 # Gates that need a fixture generated once by a live model (never in CI):
@@ -53,9 +55,23 @@ GATES = [
 # of the gate above so `cargo test` runs it too.
 NEEDS_FIXTURE = {
     'ai link proposals': 'crates/storage-sqlite/tests/fixtures/link_corpus_answers.json',
+    # The E1/E2 gold set lives on the user's disk; a path is absolute when it
+    # starts with a drive letter or a separator.
+    'extraction eval': os.path.join(
+        os.environ.get('XEMNAS_EVAL_DIR') or os.path.join(
+            os.environ.get('LOCALAPPDATA', ''), 'xemnas', 'evals', 'e1'),
+        'labels.jsonl'),
+    'judge eval': os.path.join(
+        os.environ.get('XEMNAS_EVAL_DIR') or os.path.join(
+            os.environ.get('LOCALAPPDATA', ''), 'xemnas', 'evals', 'e1'),
+        'labels.jsonl'),
 }
 
 KEEP = re.compile(r'(?:^|\.\.\. )((?:gate |summary |mention |latency|refresh_|build_pack |render |observation_query ).*)')
+
+# Gates whose fixture is the user's label file: an empty file means the labels
+# were not written yet, so the gate skips instead of failing.
+LABELLED = {'extraction eval', 'judge eval'}
 
 
 def package_dir(name):
@@ -108,9 +124,17 @@ def main():
     failed = []
     for gate in GATES:
         fixture = NEEDS_FIXTURE.get(gate[0])
-        if fixture and not os.path.exists(os.path.join(ROOT, fixture)):
+        if fixture and not os.path.isabs(fixture):
+            fixture = os.path.join(ROOT, fixture)
+        if fixture and not os.path.exists(fixture):
             print(f'skip {gate[0]}')
             print(f'     fixture not generated yet: {fixture}')
+            continue
+        # The E1/E2 gates read the user's labels; with none written yet there is
+        # nothing to measure, and the gate only fails between 0 and 90%.
+        if gate[0] in LABELLED and not os.path.getsize(fixture):
+            print(f'skip {gate[0]}')
+            print(f'     no labels yet: {fixture}')
             continue
         passed, lines, output = run_gate(*gate)
         print(f"{'ok  ' if passed else 'FAIL'} {gate[0]}")
