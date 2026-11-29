@@ -1538,6 +1538,8 @@ fn context_endpoint_follows_the_project_mode() {
     let location = register_project(&store, &root);
     seed_convention(&store, &location);
     let server = start_with_context(&store, root.clone());
+    // Unconfigured projects inject; this test exercises each explicit mode.
+    set_context_mode(&store, &location, ContextMode::Off);
 
     let (status, raw) = get(&server, "/v1/capabilities", Some(server.token()), None);
     assert_eq!(status, 200);

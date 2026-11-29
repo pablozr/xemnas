@@ -98,6 +98,15 @@ fn registers_a_folder_and_releases_its_quarantined_captures() {
         })
         .expect("count receipts");
     assert_eq!(receipts, 1, "the capture is persisted");
+    let injection: String = database
+        .query_row(
+            "SELECT mode FROM project_context_settings \
+             WHERE project_id = (SELECT id FROM projects LIMIT 1)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("context settings");
+    assert_eq!(injection, "inject", "a new project injects by default");
 
     let again = xemnas(&data, &["--register-project", &project.to_string_lossy()]);
     assert!(again.status.success());

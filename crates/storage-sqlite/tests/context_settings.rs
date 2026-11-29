@@ -7,12 +7,12 @@ use application::projects::Projects;
 use rusqlite::Connection;
 
 #[test]
-fn settings_default_to_off_and_are_saved_per_project() {
+fn settings_default_to_inject_and_are_saved_per_project() {
     let test = support::open("settings", &["p1", "p2"]);
     let settings = ContextSettings::new(test.store.clone());
 
     let initial = settings.get("p1").expect("get");
-    assert_eq!(initial.mode, ContextMode::Off);
+    assert_eq!(initial.mode, ContextMode::Inject);
     assert_eq!((initial.budget_tokens, initial.updated_at), (None, None));
 
     let saved = settings
@@ -30,7 +30,7 @@ fn settings_default_to_off_and_are_saved_per_project() {
         .expect("change");
     let read = settings.get("p1").expect("get");
     assert_eq!((read.mode, read.budget_tokens), (ContextMode::Inject, None));
-    assert_eq!(settings.get("p2").expect("other").mode, ContextMode::Off);
+    assert_eq!(settings.get("p2").expect("other").mode, ContextMode::Inject);
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn migration_0013_upgrades_a_version_12_database() {
         .expect("simulate version 12");
     let reopened = storage_sqlite::SqliteStore::open(&database).expect("reopen and migrate");
     let settings = ContextSettings::new(reopened);
-    assert_eq!(settings.get("p1").expect("get").mode, ContextMode::Off);
+    assert_eq!(settings.get("p1").expect("get").mode, ContextMode::Inject);
     settings
         .set("p1", ContextMode::Shadow, None)
         .expect("set after upgrade");

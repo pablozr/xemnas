@@ -499,19 +499,12 @@ fn main() {
         let store = store.clone();
         let outbox = paths.outbox_dir.clone();
         std::sync::Arc::new(move |directory: &str| {
-            let projects = application::projects::Projects::new(store.clone());
-            match projects.register(directory) {
-                Ok(project) => {
+            match register_with_injection(&store, directory) {
+                Ok(message) => {
                     drain_outbox(&store, &outbox);
-                    Ok(format!("registered {}", project.location()))
+                    Ok(message)
                 }
-                Err(application::projects::ProjectError::AlreadyRegistered) => {
-                    Ok(format!("already registered: {directory}"))
-                }
-                Err(application::projects::ProjectError::InvalidLocation) => {
-                    Ok(format!("folder does not exist: {directory}"))
-                }
-                Err(error) => Err(error.to_string()),
+                Err(message) => Err(message),
             }
         })
     };
@@ -587,6 +580,9 @@ fn main() {
         tracing::info!(operation = "background", "core running without a window");
         while show_rx.recv().is_ok() {
             open_shell(&store);
+            // Requests that arrived while the window was open must not reopen
+            // it one by one after it closes.
+            while show_rx.try_iter().next().is_some() {}
         }
     } else {
         open_shell(&store);
@@ -1283,29 +1279,45 @@ fn register_project_direct(paths: &application::AppPaths, directory: &str) -> i3
             return 1;
         }
     };
+    match register_with_injection(&store, directory) {
+        Ok(message) => {
+            println!("{message}");
+            drain_outbox(&store, &paths.outbox_dir);
+            0
+        }
+        Err(message) => {
+            eprintln!("register-project: {message}");
+            1
+        }
+    }
+}
+
+/// Registers `directory` and leaves context injection on for the project.
+fn register_with_injection(store: &SqliteStore, directory: &str) -> Result<String, String> {
+    use application::context_settings::{ContextMode, ContextSettings};
     let projects = application::projects::Projects::new(store.clone());
     match projects.register(directory) {
         Ok(project) => {
-            println!(
-                "registered {project_location}",
-                project_location = project.location()
+            let _ = ContextSettings::new(store.clone()).set(
+                project.id().as_str(),
+                ContextMode::Inject,
+                None,
             );
-            drain_outbox(&store, &paths.outbox_dir);
-            0
+            Ok(format!("registered {}", project.location()))
         }
         Err(application::projects::ProjectError::AlreadyRegistered) => {
-            println!("already registered: {directory}");
-            drain_outbox(&store, &paths.outbox_dir);
-            0
+            if let Ok(Some(record)) =
+                application::projects::find_project_by_directory(store, directory)
+            {
+                let _ =
+                    ContextSettings::new(store.clone()).set(&record.id, ContextMode::Inject, None);
+            }
+            Ok(format!("already registered: {directory}"))
         }
         Err(application::projects::ProjectError::InvalidLocation) => {
-            println!("folder does not exist: {directory}");
-            0
+            Ok(format!("folder does not exist: {directory}"))
         }
-        Err(error) => {
-            eprintln!("register-project: {error}");
-            1
-        }
+        Err(error) => Err(error.to_string()),
     }
 }
 

@@ -168,6 +168,7 @@ fn no_match_is_recorded() {
 fn disabled_and_unregistered_are_recorded() {
     let test = support::open("requests-off", &["p1"]);
     let path = register_directory(&test, "p1");
+    set_mode(&test, "p1", ContextMode::Off, None);
     let injection = ContextInjection::new(test.store.clone());
     injection
         .prepare(request(&path, "s1", "cache da API"))

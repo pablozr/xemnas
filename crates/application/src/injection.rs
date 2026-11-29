@@ -371,9 +371,11 @@ where
             return Ok(InjectionOutcome::empty(ContextMode::Off));
         };
         let settings = self.store.context_settings(&project.id)?;
+        // A project that never chose a mode injects by default (ADR-0019);
+        // only an explicit Off row turns it off.
         let mode = settings
             .as_ref()
-            .map_or(ContextMode::Off, |settings| settings.mode);
+            .map_or(ContextMode::Inject, |settings| settings.mode);
         let Some(delivery) = mode.delivery() else {
             self.record_request(
                 started,
