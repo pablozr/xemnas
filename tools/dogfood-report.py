@@ -17,20 +17,25 @@ Metric definitions follow the in-app Diagnostics (storage-sqlite/src/diagnostics
 latency is candidate `created_at` minus capture `received_at`; review time is
 decision `confirmed_at` minus candidate `created_at`; noise is dismissed over
 decided (accepted, edited_and_accepted, dismissed); losses are failed jobs and
-failed/skipped assessments. Rejected counts the files in `outbox/rejected/` per local
+assessments that actually failed (a skipped analysis is not a loss). Rejected counts
+the files in `outbox/rejected/` per local
 day of their `rejected_at` (captures the app refused, never in the database); the line
 below the table gives the outbox right now: pending files (waiting for the app to open,
 oldest by `observed_at`, else file mtime) and rejected files per reason code. Only
 counts and codes are read from the outbox; a rejected diagnostic may also carry
 `canonical_path` and `project_candidate`, which this report ignores (only `code`
-enters the document). The quarantine (`unregistered/`) adds
-"Aguardando registro: <folder name> (N)" per root. Percentiles use the same nearest-rank rule
+enters the document). The quarantine (`unregistered/`) adds only
+"Aguardando registro: N capturas em M pasta(s)." — never a folder name.
+Percentiles use the same nearest-rank rule
 (index = round((n - 1) * p)). Days are local-time days; the database stores UTC.
 
 Session coverage compares, per local day, the Claude Code transcripts modified
 that day (`~/.claude/projects/**/*.jsonl`, without `subagents/`) with the hook
-checkpoints modified that day (`adapter/claude-code/*.json`) and the sessions
-with an injection (`context_injections.session_id`). A day with sessions and no
+checkpoints modified that day (`adapter/claude-code/*.json`) **by session id**:
+a checkpoint counts only when the same session also has a transcript that day,
+so a backfill cannot inflate the number, and coverage never exceeds 100%. Agent
+sessions (OpenBot) and temporary/scratch folders leave both the denominator and
+the injection count. A day with sessions and no
 capture stays in the table with 0%. The alarm line below the table appears when
 the `install-hooks --check` equivalent fails, when an installed binary is more
 than 7 days older than the last `apps/` commit, or when a day has coverage
@@ -133,7 +138,7 @@ def collect(db, tz):
     count("SELECT created_at, tokens FROM context_injections", "tokens", True)
     count("SELECT created_at, omitted FROM context_injections", "omitted", True)
     count("SELECT updated_at FROM jobs WHERE state = 'failed'", "lost")
-    count("SELECT finished_at FROM assessments WHERE outcome IN ('failed','skipped')", "lost")
+    count("SELECT finished_at FROM assessments WHERE outcome = 'failed'", "lost")
 
     latency = (
         "SELECT dc.created_at, r.received_at FROM decision_candidates dc "
@@ -192,26 +197,85 @@ def mtime_day(path, tz):
         return None
 
 
-def transcript_days(projects, tz, days):
-    """Counts the Claude Code transcripts modified per day, without `subagents/`."""
-    if projects is None or not Path(projects).is_dir():
-        return
-    for path in Path(projects).rglob("*.jsonl"):
-        if "subagents" in path.parts:
-            continue
-        day = mtime_day(path, tz)
-        if day:
-            days[day]["sessions"] += 1
+# Sessions that never count for coverage or injection: OpenBot agents, the
+# transient scratch/temp folders and their worktrees.
+EXCLUDED_CWD_MARKERS = (
+    "/openbot/agents/",
+    "/appdata/local/temp/",
+    "/appdata/roaming/claude/scratch-workspaces/",
+    "/appdata/local/claude-data/",
+    "/.t3/",
+)
 
 
-def checkpoint_days(checkpoints, tz, days):
-    """Counts the hook checkpoints modified per day."""
-    if checkpoints is None or not Path(checkpoints).is_dir():
-        return
-    for path in Path(checkpoints).glob("*.json"):
-        day = mtime_day(path, tz)
-        if day:
-            days[day]["hook_sessions"] += 1
+def session_identity(path):
+    """`(session_id, cwd)` from the first lines; the file stem is the fallback."""
+    session = path.stem
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace") as handle:
+            for _ in range(50):
+                line = handle.readline()
+                if not line:
+                    break
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                session_id = value.get("sessionId")
+                if isinstance(session_id, str) and session_id:
+                    session = session_id
+                cwd = value.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return session, cwd
+    except OSError:
+        return None
+    return session, None
+
+
+def excluded_session(cwd):
+    """Whether the session's working directory is an agent or a temporary one."""
+    if not isinstance(cwd, str):
+        return False
+    text = cwd.replace("\\", "/").lower()
+    return any(marker in text for marker in EXCLUDED_CWD_MARKERS)
+
+
+def coverage_days(projects, checkpoints, tz, days):
+    """Coverage per day, intersected by session id; returns the excluded ids.
+
+    A checkpoint only counts when the same session also has a transcript
+    modified that day, so a backfill cannot inflate the coverage. The
+    intersection is naturally at most 100%.
+    """
+    session_sets = defaultdict(set)
+    excluded = set()
+    if projects is not None and Path(projects).is_dir():
+        for path in Path(projects).rglob("*.jsonl"):
+            if "subagents" in path.parts:
+                continue
+            day = mtime_day(path, tz)
+            if not day:
+                continue
+            identity = session_identity(path)
+            if identity is None:
+                continue
+            session, cwd = identity
+            if excluded_session(cwd):
+                excluded.add(session)
+                continue
+            session_sets[day].add(session)
+    hook_sets = defaultdict(set)
+    if checkpoints is not None and Path(checkpoints).is_dir():
+        for path in Path(checkpoints).glob("*.json"):
+            day = mtime_day(path, tz)
+            if day:
+                hook_sets[day].add(path.stem)
+    for day, sessions in session_sets.items():
+        days[day]["sessions"] = len(sessions)
+        days[day]["hook_sessions"] = len(hook_sets[day] & sessions)
+    return excluded
 
 
 def coverage_cells(showing, data):
@@ -220,7 +284,7 @@ def coverage_cells(showing, data):
         return [DASH, DASH, DASH]
     sessions = data["sessions"]
     hooked = data["hook_sessions"]
-    coverage = f"{hooked / sessions:.0%}" if sessions else DASH
+    coverage = f"{min(hooked / sessions, 1.0):.0%}" if sessions else DASH
     return [sessions, hooked, coverage]
 
 
@@ -333,10 +397,10 @@ def outbox_line(outbox, tz):
 
 
 def quarantine_text(outbox):
-    """` Aguardando registro: <pasta> (N), ...` from `unregistered/index.json`, or ''.
+    """` Aguardando registro: N capturas em M pasta(s).` from the index, or ''.
 
-    Only the last path component of each root and a count are written, never the
-    whole path; the app keeps the captures intact until the folder is registered."""
+    Counts only: the versioned diary must not carry folder names. The app keeps
+    the captures intact until the folder is registered."""
     index = read_json(Path(outbox, "unregistered", "index.json"))
     counts = defaultdict(int)
     for entry in index.values():
@@ -345,8 +409,7 @@ def quarantine_text(outbox):
             counts[root.replace(chr(92), "/").rstrip("/").rsplit("/", 1)[-1] or root] += 1
     if not counts:
         return ""
-    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    return " Aguardando registro: " + ", ".join(f"{name} ({n})" for name, n in ranked) + "."
+    return f" Aguardando registro: {sum(counts.values())} capturas em {len(counts)} pasta(s)."
 
 
 def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
@@ -355,9 +418,9 @@ def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
     if outbox is not None:
         count_rejected(outbox, tz, days)
     showing_coverage = projects is not None or checkpoints is not None
+    excluded_sessions = set()
     if showing_coverage:
-        transcript_days(projects, tz, days)
-        checkpoint_days(checkpoints, tz, days)
+        excluded_sessions = coverage_days(projects, checkpoints, tz, days)
     has_mcp = has_table(db, "agent_queries")
     # A day exists only when something happened in it.
     active = sorted(day for day, data in days.items() if any(data.values()))
@@ -414,11 +477,14 @@ def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
                 prompt["error"],
                 p95,
             ),
-            "Hook stop: sent={}, queued={}, parked={}, refused={}, failed={}.".format(
+            "Hook stop: sent={}, queued={}, parked={}, refused={}, "
+            "input_error={}, checkpoint_error={}, failed={}.".format(
                 stop["sent"],
                 stop["queued"],
                 stop["parked"],
                 stop["refused"],
+                stop["input_error"],
+                stop["checkpoint_error"],
                 stop["failed"],
             ),
         ]
@@ -442,7 +508,12 @@ def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
     if lookups and lookups[1]:
         lines += ["", f"MCP: get_decision após injeção: {lookups[0]} de {lookups[1]}."]
     if projects is not None and outbox is not None:
-        lines += ["", readiness_sentence(readiness(db, now, outbox, days, events))]
+        lines += [
+            "",
+            readiness_sentence(
+                readiness(db, now, outbox, days, events, excluded_sessions)
+            ),
+        ]
     alarms = alarm_lines(days, settings, install_dir, repo)
     if alarms:
         lines += ["", "**Alarme:** " + "; ".join(alarms) + "."]
@@ -548,7 +619,7 @@ def refused_in_window(outbox, since):
     return count
 
 
-def readiness(db, now, outbox, days, events):
+def readiness(db, now, outbox, days, events, excluded_sessions=None):
     """The 7-day readiness numbers of the core track (counts only)."""
     since = iso_since(now)
     since_day = since[:10]
@@ -575,15 +646,20 @@ def readiness(db, now, outbox, days, events):
     if has_table(db, "context_injections"):
         columns = {row[1] for row in db.execute("PRAGMA table_info(context_injections)")}
         if "session_id" in columns:
-            injected = db.execute(
-                "SELECT COUNT(DISTINCT session_id) FROM context_injections "
-                "WHERE created_at >= ?",
-                (since,),
-            ).fetchone()[0]
+            excluded = excluded_sessions or set()
+            sessions_with_injection = {
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT session_id FROM context_injections "
+                    "WHERE created_at >= ?",
+                    (since,),
+                )
+            }
+            injected = len(sessions_with_injection - excluded)
     return {
         "acceptance": accepted / denominator if denominator else None,
         "losses": lost + failed,
-        "coverage": hooked / sessions if sessions else None,
+        "coverage": min(hooked / sessions, 1.0) if sessions else None,
         "injection": injected / hooked if hooked else None,
     }
 

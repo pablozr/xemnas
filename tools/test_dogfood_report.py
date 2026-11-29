@@ -114,7 +114,7 @@ class DogfoodReportTests(unittest.TestCase):
             self.assertEqual(second[10:13], ["1", "300", "4"])
             self.assertEqual(second[13:15], ["—", "—"])
             self.assertEqual(second[15], "0")  # rejected, no outbox given
-            self.assertEqual(second[16].rstrip(" |"), "2")  # failed job + skipped assessment
+            self.assertEqual(second[16].rstrip(" |"), "1")  # failed job only
             self.assertIn("Atualizado em 2026-10-07 12:00", block)
 
     def test_agent_queries_when_present(self):
@@ -140,13 +140,13 @@ class DogfoodReportTests(unittest.TestCase):
             first, second = rows_of(block)
             self.assertEqual(first[15], "2")
             self.assertEqual(second[15], "1")
-            self.assertIn("| 3 | 2 |", block.split("**Total")[1])
+            self.assertIn("| 3 | 1 |", block.split("**Total")[1])
             self.assertIn("Outbox agora: 2 pendentes (mais antiga de 2026-10-04) e 4 rejeitadas "
                           "por motivo: desconhecido=1, other=1, project_not_registered=2.", block)
             self.assertLess(block.index("Outbox agora"), block.index("Atualizado em"))
             self.assertNotIn(SECRET, block)
 
-    def test_quarantine_is_listed_by_folder_name_and_count(self):
+    def test_quarantine_is_counted_without_folder_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             db = make_db(root / "app.db")
@@ -157,7 +157,9 @@ class DogfoodReportTests(unittest.TestCase):
             (outbox / "unregistered" / "index.json").write_text(json.dumps(index), encoding="utf-8")
             block = report.render(db, TZ, NOW, outbox)
             db.close()
-            self.assertIn("Aguardando registro: alpha (3), beta (1).", block)
+            self.assertIn("Aguardando registro: 4 capturas em 2 pasta(s).", block)
+            self.assertNotIn("alpha", block)
+            self.assertNotIn("beta", block)
             self.assertNotIn("C:/work", block)
 
     def test_missing_outbox_is_omitted(self):
@@ -267,6 +269,66 @@ class DogfoodReportTests(unittest.TestCase):
             )
             self.assertNotIn("**Alarme:**", block)
 
+    def test_a_checkpoint_without_a_transcript_that_day_cannot_inflate_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = sqlite3.connect(root / "app.db")
+            db.executescript(SCHEMA)
+            db.commit()
+            projects = root / "projects"
+            transcript = projects / "C--x" / "a.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}", encoding="utf-8")
+            checkpoints = root / "checkpoints"
+            checkpoints.mkdir()
+            stamp = NOW.timestamp()
+            os.utime(transcript, (stamp, stamp))
+            for name in ("a.json", "b.json"):
+                checkpoint = checkpoints / name
+                checkpoint.write_text("{}", encoding="utf-8")
+                os.utime(checkpoint, (stamp, stamp))
+
+            block = report.render(db, TZ, NOW, projects=projects, checkpoints=checkpoints)
+            db.close()
+            self.assertEqual(
+                [cell.rstrip(" |") for cell in rows_of(block)[0][-3:]],
+                ["1", "1", "100%"],
+                "only the checkpoint of the same session counts",
+            )
+
+    def test_agent_and_temp_sessions_leave_the_denominator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db = sqlite3.connect(root / "app.db")
+            db.executescript(SCHEMA)
+            db.commit()
+            projects = root / "projects"
+            stamp = NOW.timestamp()
+            for folder, name, cwd in (
+                ("C--x", "real", "C:/Users/Pablo/project"),
+                ("C--agent", "agent", "C:\\Users\\Pablo\\OpenBot\\Agents\\agent-1"),
+            ):
+                transcript = projects / folder / f"{name}.jsonl"
+                transcript.parent.mkdir(parents=True, exist_ok=True)
+                transcript.write_text(
+                    json.dumps({"sessionId": name, "cwd": cwd}), encoding="utf-8"
+                )
+                os.utime(transcript, (stamp, stamp))
+            checkpoints = root / "checkpoints"
+            checkpoints.mkdir()
+            for name in ("real", "agent"):
+                checkpoint = checkpoints / f"{name}.json"
+                checkpoint.write_text("{}", encoding="utf-8")
+                os.utime(checkpoint, (stamp, stamp))
+
+            block = report.render(db, TZ, NOW, projects=projects, checkpoints=checkpoints)
+            db.close()
+            self.assertEqual(
+                [cell.rstrip(" |") for cell in rows_of(block)[0][-3:]],
+                ["1", "1", "100%"],
+                "the agent session is not in the denominator",
+            )
+
     def test_hooks_installed_needs_the_three_commands_and_the_executable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -349,7 +411,7 @@ class DogfoodReportTests(unittest.TestCase):
                 transcript.parent.mkdir(parents=True, exist_ok=True)
                 transcript.write_text("{}", encoding="utf-8")
                 os.utime(transcript, (moment, moment))
-                checkpoint = checkpoints / f"s{index}.json"
+                checkpoint = checkpoints / f"t{index}.json"
                 checkpoint.parent.mkdir(parents=True, exist_ok=True)
                 checkpoint.write_text("{}", encoding="utf-8")
                 os.utime(checkpoint, (moment, moment))
@@ -379,7 +441,9 @@ class DogfoodReportTests(unittest.TestCase):
                 block,
             )
             self.assertIn(
-                "Hook stop: sent=9, queued=0, parked=0, refused=1, failed=1.", block
+                "Hook stop: sent=9, queued=0, parked=0, refused=1, "
+                "input_error=0, checkpoint_error=0, failed=1.",
+                block,
             )
             self.assertIn(
                 "Pedidos de contexto: injetados=2, sem correspondência=1, "
