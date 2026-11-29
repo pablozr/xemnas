@@ -243,6 +243,64 @@ fn file_context_follows_the_project_map() {
 }
 
 #[test]
+fn an_injected_decision_is_marked_when_opened_afterwards() {
+    let test = support::open("agent-injected-before", &["p1"]);
+    let path = register_directory(&test);
+    let injected = support::decision(&test.store, "p1", "injected", "Qual banco?", "SQLite");
+    let plain = support::decision(&test.store, "p1", "plain", "Qual fila?", "Em memória");
+    let connection = Connection::open(test.root.join("app.db")).expect("raw");
+    connection
+        .execute(
+            "INSERT INTO context_injections \
+             (injection_id, session_id, project_id, mode, tokens, omitted, created_at) \
+             VALUES ('inj-1', 's1', 'p1', 'inject', 10, 0, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour'))",
+            [],
+        )
+        .expect("injection");
+    connection
+        .execute(
+            "INSERT INTO context_injection_items \
+             (injection_id, position, item_kind, item_id, item_version) \
+             VALUES ('inj-1', 0, 'decision', ?1, 1)",
+            [&injected],
+        )
+        .expect("item");
+
+    let access = AgentAccess::new(test.store.clone());
+    access.decision(&path, &injected).expect("injected");
+    access.decision(&path, &plain).expect("plain");
+
+    let mut statement = connection
+        .prepare("SELECT injected_before FROM agent_queries ORDER BY query_id")
+        .expect("prepare");
+    let flags: Vec<Option<i64>> = statement
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(flags, [Some(1), Some(0)]);
+
+    // Older than the 24-hour window: it no longer marks the lookup.
+    connection
+        .execute(
+            "UPDATE context_injections SET created_at = \
+             strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days')",
+            [],
+        )
+        .expect("age the injection");
+    access.decision(&path, &injected).expect("old injection");
+    let last: Option<i64> = connection
+        .query_row(
+            "SELECT injected_before FROM agent_queries ORDER BY query_id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("last");
+    assert_eq!(last, Some(0));
+}
+
+#[test]
 fn every_query_is_logged_without_its_text() {
     let test = support::open("agent-queries", &["p1"]);
     let path = register_directory(&test);

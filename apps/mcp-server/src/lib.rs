@@ -4,4 +4,5 @@
 
 pub mod backend;
 pub mod hook;
+pub mod install_hooks;
 pub mod protocol;

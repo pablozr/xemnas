@@ -54,6 +54,7 @@ fn populate(test: &support::TestStore, project: &str) {
             outcome: AgentOutcome::Empty,
             chars: 0,
             created_at: "2026-09-30T00:00:00Z".to_string(),
+            injected_before: None,
         })
         .expect("agent query");
 }

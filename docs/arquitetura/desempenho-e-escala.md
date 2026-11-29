@@ -180,5 +180,19 @@ do mesmo tipo se juntam na hora de rodar:
   de 2.500 nós por movimento do mouse é pequena diante do que foi poupado. Duas
   execuções por célula, uma máquina: não é p95.
 
+## App residente (`--background`, 27/11/2026)
+
+O spike do ADR-0019 mediu o processo residente sem janela (API, jobs, juiz e drain):
+
+- **Ocioso, 10 minutos:** 23,9 MB de RSS e 0,15% de CPU em 12 núcleos (média do
+  processo no intervalo). O orçamento era ≤120 MB e <1% de CPU.
+- **Depois de importar 5 capturas:** 23,7 MB e 0,15% em 5 minutos; a importação e os
+  jobs de análise não mudam a ordem de grandeza.
+- **Como foi medido:** `xemnas.exe --background` instalado em `~/.xemnas/bin`,
+  `Get-Process xemnas` para o RSS e `TotalProcessorTime` para a CPU; a média divide o
+  delta pelo intervalo e pelo número de núcleos.
+- **Limite conhecido:** a janela abre sob demanda por `POST /v1/app/show` (segunda
+  execução ou pedido explícito); com ela fechada, o núcleo e a API continuam.
+
 Telas novas seguem estas regras antes de seguir o padrão visual
 (`docs/design/VISUAL-IDENTITY.md`).

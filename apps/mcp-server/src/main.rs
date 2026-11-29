@@ -1,5 +1,6 @@
 //! `xemnas-mcp`: started by the agent; stdout carries only the protocol.
-//! `xemnas-mcp hook prompt|stop` handles Claude Code hook events instead.
+//! `xemnas-mcp hook prompt|stop` handles Claude Code hook events instead, and
+//! `xemnas-mcp install-hooks` merges those hooks into the settings.
 
 use std::io::{BufRead, Write};
 
@@ -8,9 +9,19 @@ use xemnas_mcp::protocol::{handle, parse_error};
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.first().map(String::as_str) == Some("hook") {
-        xemnas_mcp::hook::run(arguments.get(1).map(String::as_str).unwrap_or_default());
-        return;
+    match arguments.first().map(String::as_str) {
+        Some("hook") => {
+            let subcommand = arguments.get(1).map(String::as_str).unwrap_or_default();
+            if subcommand == "backfill" {
+                std::process::exit(xemnas_mcp::hook::backfill::run(&arguments[2..]));
+            }
+            xemnas_mcp::hook::run(subcommand);
+            return;
+        }
+        Some("install-hooks") => {
+            std::process::exit(xemnas_mcp::install_hooks::run(&arguments[1..]));
+        }
+        _ => {}
     }
     let directory = project_directory();
     let backend = HttpBackend::new(application::AppPaths::from_env().runtime_dir, directory);

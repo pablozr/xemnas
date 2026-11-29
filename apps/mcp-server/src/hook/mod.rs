@@ -6,8 +6,10 @@
 //! nothing on failure and writes at most one sanitized line (ids and counts,
 //! never prompt or content text) to stderr.
 
+pub mod backfill;
 pub mod deliver;
 pub mod envelope;
+pub mod events;
 pub mod prompt;
 pub mod root;
 pub mod stop;
@@ -45,14 +47,49 @@ fn handle(subcommand: &str) {
     };
     let paths = application::AppPaths::from_env();
     match subcommand {
-        "prompt" => match prompt::execute(&event, &paths.runtime_dir) {
-            Ok(Some(line)) => println!("{line}"),
-            Ok(None) => {}
-            Err(reason) => eprintln!("xemnas hook: prompt {reason}"),
-        },
+        "prompt" => {
+            let started = std::time::Instant::now();
+            match prompt::execute(&event, &paths.runtime_dir) {
+                Ok(report) => {
+                    if let Some(line) = report.line {
+                        println!("{line}");
+                    }
+                    events::record_prompt(
+                        &paths.data_dir,
+                        report.outcome.as_str(),
+                        started.elapsed().as_millis(),
+                    );
+                }
+                Err(reason) => {
+                    let outcome = if reason == "timeout" {
+                        "timeout"
+                    } else {
+                        "error"
+                    };
+                    events::record_prompt(&paths.data_dir, outcome, started.elapsed().as_millis());
+                    eprintln!("xemnas hook: prompt {reason}");
+                }
+            }
+        }
         "stop" | "session-end" => {
-            if let Err(reason) = stop::execute(&event, &paths, subcommand == "session-end") {
-                eprintln!("xemnas hook: {subcommand} {reason}");
+            match stop::execute(&event, &paths, subcommand == "session-end") {
+                Ok(report) => {
+                    events::record_stop(&paths.data_dir, "sent", report.sent);
+                    events::record_stop(&paths.data_dir, "queued", report.queued);
+                    events::record_stop(&paths.data_dir, "parked", report.skipped);
+                    events::record_stop(&paths.data_dir, "refused", report.refused);
+                }
+                Err(reason) => {
+                    // Input problems are not loss; only a capture that could
+                    // not be stored (or an unsaved checkpoint) is operational.
+                    let outcome = match reason {
+                        "invalid input" | "transcript unreadable" => "input_error",
+                        "checkpoint not saved" => "checkpoint_error",
+                        _ => "failed",
+                    };
+                    events::record_stop(&paths.data_dir, outcome, 1);
+                    eprintln!("xemnas hook: {subcommand} {reason}");
+                }
             }
         }
         _ => eprintln!("xemnas hook: unknown subcommand"),
