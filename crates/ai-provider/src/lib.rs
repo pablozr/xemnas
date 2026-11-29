@@ -59,8 +59,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Service name used for the OS keychain entries.
 pub const KEYRING_SERVICE: &str = "xemnas.ai-profile";
 
-/// System prompt describing the strict JSON contract expected back.
-pub(crate) const SYSTEM_PROMPT: &str = concat!(
+/// System prompt describing the strict JSON contract expected back. Public so
+/// the live evals can hash it into the prompt version.
+pub const SYSTEM_PROMPT: &str = concat!(
     "You read one turn of a coding session (the user's \
 message, the assistant's answer, tool summaries and code diffs) and propose what is worth \
 remembering about the project, for a human to confirm later. Most turns contain nothing: an \

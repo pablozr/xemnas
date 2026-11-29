@@ -9,3 +9,6 @@
 node_modules/
 adapters/opencode/dist/
 *.tsbuildinfo
+
+__pycache__/
+*.pyc

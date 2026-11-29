@@ -1712,6 +1712,88 @@ where
     }
 }
 
+/// One item of a standalone judge call: what the live eval and diagnostics
+/// send, without the review pipeline's bookkeeping.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct JudgeItem {
+    /// Stable id of the item.
+    pub id: String,
+    /// The title, used when a reason names another item.
+    pub title: String,
+    /// The compact text, as production builds it.
+    pub text: String,
+    /// The question of a candidate decision, to look for decisions in force
+    /// that resemble it.
+    pub near: Option<String>,
+}
+
+/// The judge's `(system, user, ids)` for `items` and the decisions in force,
+/// exactly as a production review call builds it.
+#[doc(hidden)]
+pub fn judge_request(
+    items: &[JudgeItem],
+    in_force: &[StoredDecision],
+    language: OutputLanguage,
+) -> (String, String, Vec<String>) {
+    let batch: Vec<Item> = items
+        .iter()
+        .map(|item| Item {
+            kind: ItemKind::Candidate,
+            id: item.id.clone(),
+            title: item.title.clone(),
+            text: item.text.clone(),
+            waiting_since: String::new(),
+            triage: Triage::Ask,
+            ai_link: false,
+            near: item.near.clone(),
+            rule: None,
+            similar_rules: Vec::new(),
+        })
+        .collect();
+    let ids: Vec<String> = (1..=batch.len()).map(|at| format!("I{at}")).collect();
+    let batch: Vec<&Item> = batch.iter().collect();
+    let (user, _, _) = review_message(language, &ids, &batch, in_force);
+    (REVIEW_PROMPT.to_string(), user, ids)
+}
+
+/// The text the judge sees for a candidate decision, as production builds it.
+#[doc(hidden)]
+pub fn judge_candidate_text(
+    kind: &str,
+    question: &str,
+    choice: &str,
+    rationale: &str,
+    confidence: f64,
+    sources: &str,
+) -> String {
+    format!(
+        "[{kind}] Question: {} | Choice: {} | Why: {} | Extractor confidence: {:.0}% | Sources: {}",
+        clip(question, 200),
+        clip(choice, 200),
+        clip(rationale, SENT_CHARS),
+        confidence * 100.0,
+        sources
+    )
+}
+
+/// The text the judge sees for a claim, as production builds it.
+#[doc(hidden)]
+pub fn judge_claim_text(
+    kind: &str,
+    statement: &str,
+    quote: &str,
+    decision_question: &str,
+) -> String {
+    format!(
+        "[context {}] {} | Quote: {} | From decision: {}",
+        kind,
+        clip(statement, 200),
+        clip(quote, SENT_CHARS),
+        clip(decision_question, 160)
+    )
+}
+
 /// The user message of one judge call: the language line, the items with
 /// their ids, then the rules and decisions in force they point at. Also the
 /// decisions and rules shown, in the order of their ids `D*` and `R*`.
