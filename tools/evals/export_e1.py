@@ -1,9 +1,9 @@
 """Exporta o conjunto ouro do E1 (extração) a partir do banco do xemnas.
 
 Lê o banco só para leitura (`?mode=ro`), nunca escreve nele. Grava em
-`%LOCALAPPDATA%\\xemnas\\evals\\e1` (ou `XEMNAS_EVAL_DIR`), recusando-se a
-sobrescrever a pasta sem `--force`. Só números e projetos como P01 vão para o
-manifesto; o conteúdo fica na pasta local.
+`%LOCALAPPDATA%\xemnas\evals\e1` (ou `XEMNAS_EVALS_DIR`, com `XEMNAS_EVAL_DIR`
+como apelido), recusando-se a sobrescrever a pasta sem `--force`. Só números e
+projetos como P01 vão para o manifesto; o conteúdo fica na pasta local.
 
     python tools/evals/export_e1.py [--db PATH] [--audit PATH] [--dir PATH]
                                     [--n 80] [--seed 20261128] [--force]
@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 
 SEED = 20261128
 N = 80
-AUDIT = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\auditoria-30.md"
 HAIKU_START = "2026-11-28T00:00:00Z"
 
 
@@ -28,9 +27,15 @@ def default_db():
 
 
 def default_dir():
-    if os.environ.get("XEMNAS_EVAL_DIR"):
-        return os.environ["XEMNAS_EVAL_DIR"]
+    for name in ("XEMNAS_EVALS_DIR", "XEMNAS_EVAL_DIR"):
+        value = os.environ.get(name)
+        if value:
+            return value
     return os.path.join(os.environ.get("LOCALAPPDATA", ""), "xemnas", "evals", "e1")
+
+
+def default_audit(directory):
+    return os.environ.get("XEMNAS_AUDIT") or os.path.join(directory, "auditoria-30.md")
 
 
 def connect(path):
@@ -293,13 +298,16 @@ def write_items(path, db, captures, labels):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=default_db())
-    parser.add_argument("--audit", default=AUDIT)
+    parser.add_argument("--audit", default=None)
     parser.add_argument("--dir", default=default_dir())
     parser.add_argument("--n", type=int, default=N)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--prompt-version", default=None)
     args = parser.parse_args()
+    args.audit = args.audit or default_audit(args.dir)
+    if not os.path.exists(args.audit):
+        sys.exit("audit not found; pass --audit or set XEMNAS_AUDIT: " + args.audit)
 
     if os.path.isdir(args.dir) and os.listdir(args.dir) and not args.force:
         sys.exit("eval dir exists; pass --force to replace it: " + args.dir)

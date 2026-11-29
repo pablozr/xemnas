@@ -10,8 +10,6 @@ import argparse
 import json
 import os
 
-AUDIT = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\auditoria-30.md"
-FICHA = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\evals\ficha-e1.md"
 HEADER = """# Ficha E1: extração
 
 Preencha uma linha por item. Campos:
@@ -31,9 +29,19 @@ Nos blocos com `o que faltou:`, escreva uma decisão por linha no formato
 
 
 def default_dir():
-    if os.environ.get("XEMNAS_EVAL_DIR"):
-        return os.environ["XEMNAS_EVAL_DIR"]
+    for name in ("XEMNAS_EVALS_DIR", "XEMNAS_EVAL_DIR"):
+        value = os.environ.get(name)
+        if value:
+            return value
     return os.path.join(os.environ.get("LOCALAPPDATA", ""), "xemnas", "evals", "e1")
+
+
+def default_ficha(directory):
+    return os.environ.get("XEMNAS_FICHA") or os.path.join(directory, "ficha-e1.md")
+
+
+def default_audit(directory):
+    return os.environ.get("XEMNAS_AUDIT") or os.path.join(directory, "auditoria-30.md")
 
 
 def audit_numbers(path):
@@ -90,9 +98,11 @@ def block(capture, items, when, kind, audit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", default=default_dir())
-    parser.add_argument("--out", default=FICHA)
-    parser.add_argument("--audit", default=AUDIT)
+    parser.add_argument("--out", default=None)
+    parser.add_argument("--audit", default=None)
     args = parser.parse_args()
+    args.out = args.out or default_ficha(args.dir)
+    args.audit = args.audit or default_audit(args.dir)
 
     manifest_path = os.path.join(args.dir, "manifest.json")
     items_path = os.path.join(args.dir, "runs", "prod", "items.jsonl")

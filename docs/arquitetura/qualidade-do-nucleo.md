@@ -28,7 +28,7 @@ Control bloqueia o hash (o comportamento é o mesmo; só o hash muda) e imprime 
 | Triagem do turno (encanamento) | `application/tests/extraction.rs` (`triage_*`; entrada `turn triage` do `core-quality.py`) e `ai-provider/tests/extractor.rs` (`triage_sends_the_prompt_and_only_the_turn_text`) | estrutura vai direto; harness nunca chega; escolha em palavras livres chega e grava a linha; turno rotineiro termina vazio com uma linha; offline termina vazio; falhas adiam ou fecham com código | todos passam | 8/8 em `cargo test -p application --test extraction triage_` |
 | Triagem do turno, acerto ao vivo | `ai-provider/tests/triage_live.rs` (ignorado; `XEMNAS_LIVE_TRIAGE=1`) | decisões reconhecidas e não-decisões barradas, chamadas, caracteres | reconhecidas = 1,0; barradas ≥ 0,96 | 26/10/2026, `sonnet` (Claude Code): 21/21 reconhecidas; 25/29 barradas (0,862); 50 chamadas, 33.233 caracteres; 227 s (≈ 4,5 s por chamada). Mesmo dia, "durável" definido no prompt: 21/21; 28/29 (0,966); 40.983 caracteres; 203 s |
 | Extração (E1) | `application/tests/extraction_eval.rs` (`extraction_eval_gate`, ignorado), conjunto ouro local em `%LOCALAPPDATA%\xemnas\evals\e1` (fora do repositório, conversas reais) | precisão, utilidade, duplicadas, estado errado, recall estimado e as métricas do que foi aceito; cada taxa com o intervalo de Wilson de 95% | pisos em `crates/application/tests/fixtures/eval_floors.json`, começando em 0 e subindo até as metas do ADR-0020 | sem número ainda: o conjunto ouro tem 82 capturas e 219 itens, aguardando os rótulos do usuário. A rodada de produção (Sonnet até 27/11, Haiku desde 28/11) é medida por era |
-| Juiz (E2) | `application/tests/extraction_eval.rs` (`judge_eval_gate`, ignorado) | precisão do aceite, barragem, itens mandados à pessoa e kappa (só reportado), com a matriz 3x3 | pisos em `eval_floors.json`; itens mandados à pessoa ≤ 0,30 | 28/11/2026, Haiku ao vivo em 90 itens (30 da auditoria + 60 julgados pelo Sonnet): 72 aceitos, 7 descartados, 11 para a pessoa (0,122); contra o Sonnet nos 30, 23 iguais, 3 viraram pessoa e 4 descarte; contra a pré-avaliação do PM, 13 dos 16 que o PM descartaria foram aceitos |
+| Juiz (E2) | `application/tests/extraction_eval.rs` (`judge_eval_gate`, ignorado) | precisão do aceite, barragem, itens mandados à pessoa e kappa (só reportado), com a matriz 3x3 | pisos em `eval_floors.json`; itens mandados à pessoa ≤ 0,30 | 28/11/2026, Haiku ao vivo em 90 itens (30 da auditoria + 60 julgados pelo Sonnet), com a entrada da produção: 1 descartado pelas regras antes do juiz, 73 aceitos, 6 descartados e 10 para a pessoa (0,112); contra o Sonnet nos 30, 24 iguais, 2 viraram pessoa e 4 descarte; contra a pré-avaliação do PM, 12 dos 17 que o PM descartaria foram aceitos |
 | Entrega de contexto (injeção) | `storage-sqlite/tests/injection_corpus.rs` (`injection_quality_gate`, `injection_latency_gate`): reproduz o dogfood do JevGuard e roda o `prepare` real com SQLite: decisão, regra global e um `package.json` raiz com 4 observações; sessão de 7 turnos (pedido de cache, duas `<task-notification>`, pedidos sem relação com o manifest, um que cita o `vitest`, um que cita o `package.json`); 50 sessões para o tempo | `filler` (bloco sem nada do que o turno pedia), `harness` (bloco ou linha de `context_injections` para prompt sintético), cobertura do que cada turno pedia, média de tokens por bloco e p95 de `prepare` | filler = 0; harness = 0; item de origem documental injetado = 0; cobertura = 4/4; média ≤ 75 tokens; p95 ≤ 20 ms | antes (14/10/2026): filler 3, harness 1, cobertura 2/4, média 217 tokens (4 blocos, 870 tokens); p95 3,1 ms. Depois: 0, 0, 4/4, média 79 tokens (3 blocos, 237 tokens); p95 2,2 a 2,6 ms. Qualificadores como texto simples na linha compacta (14/10/2026): média 74 tokens (3 blocos, 223 tokens). Portão de densidade `compact_density_gate` (pack no formato do dogfood, 16 decisões e 53 regras, qualificadores com id de artefato): antes 2 itens de 478 caracteres nos 300 tokens, depois 3 itens de 350 caracteres; piso ≥ 3 itens e ≤ 360 caracteres por item; nenhuma linha leva `artifact_id`, `qualifiers:` nem id de artefato. Origem documental (08/11/2026): com uma decisão e uma regra extraídas de documento sobre o mesmo assunto, o bloco as levaria (média 87 tokens, `document=1`); agora `document=0`, média 74. Prompt que abre com `<div>` recebe bloco e `<bash-stdout>` não (08/11/2026); o roteiro ganhou um turno `<bash-input>` sem bloco: média 74, p95 de `prepare` 2,5 ms. Na cópia do dogfood, 89 dos 93 itens já injetados vinham de documento (88 decisões e 289 regras no total); a consulta `document_origin` custa p95 0,77 ms |
 | Reconciliação de observações | `storage-sqlite/tests/observation_reconcile.rs` (`reconcile_idle_gate`, `reconcile_tick_latency_gate`): projeto parado com `package.json` real em disco, 60 voltas do reconciliador (uma por minuto), depois manifest reescrito e `Cargo.toml` novo; 64 projetos com 3 manifests e 50 voltas para o custo | jobs `refresh_observations` e geração criados em voltas sem mudança, refresh por manifest alterado, p95 da volta sobre 64 projetos | voltas paradas depois da primeira = 0 jobs e 0 geração; manifest alterado = exatamente 1 refresh; p95 ≤ 100 ms | antes (14/10/2026, banco real): 120 jobs por hora com 2 projetos parados (60 de 60 voltas agendavam, inclusive em horas sem uso). Depois: `gate reconcile idle_ticks=60 jobs=1 generation_delta=1` (só a primeira volta depois de abrir o app agenda; as outras 59 agendam 0); `latency reconcile_tick p50=13,6 ms p95=20,0 ms` para 64 projetos |
 | Vigia de documentos | `storage-sqlite/tests/document_watch.rs` (`document_watch_gate`, `document_watch_tick_latency_gate`): projeto com ADR central já indexado, 60 voltas paradas, depois ADR editado, 3 edições em 3 voltas, ADR novo, pastas `archive-*`, `historico`, `spike` e `legacy` e projeto nunca indexado; 64 projetos com 40 documentos e 50 voltas para o custo | jobs `analyze_document` e recibos criados em voltas sem mudança, jobs por edição, rajada, arquivo novo, arquivado e projeto sem índice, p95 da volta sobre 64 projetos | voltas paradas, ADR editado, rajada de 3 edições, arquivo novo, arquivado e não indexado = 0 jobs e 0 recibos, com o índice acompanhando os arquivos; p95 ≤ 500 ms | antes (17/10/2026): documento editado, inclusive por subagente, só chegava à Revisão se alguém atualizasse o overview. Depois: `gate document_watch idle_ticks=60 jobs=0 edited_jobs=0 burst_jobs=0 new_jobs=0 archived_jobs=0 unindexed_jobs=0` (documento deixou de custar job: 1 por edição, 1 por rajada e 1 por arquivo novo, antes de 08/11/2026); `latency document_watch_tick p50=57,0 ms p95=72,5 ms`; `latency document_watch_tick p50=60,5 ms p95=72,2 ms` para 64 projetos de 40 documentos (2.560 arquivos listados, nenhum aberto; em 4 execuções, p95 de 72 a 221 ms: a listagem depende do sistema de arquivos e oscila, por isso o teto de 500 ms); a volta de assentamento (reler a pasta e calcular o hash dos 2.560 arquivos) leva ≈ 485 ms nos 64, e só roda depois de uma mudança |
@@ -259,28 +259,32 @@ Não implementadas: limite diário de triagens; modelo mais barato só para a tr
 
 O [ADR-0020](adr/0020-evals-extracao-e-juiz.md) define os dois evals e os pisos.
 O conjunto ouro fica só no computador do usuário, em
-`%LOCALAPPDATA%\xemnas\evals\e1` (ou `XEMNAS_EVAL_DIR`); o repositório
-guarda apenas números e projetos como P01.
+`%LOCALAPPDATA%\xemnas\evals\e1` (ou `XEMNAS_EVALS_DIR`, com
+`XEMNAS_EVAL_DIR` como apelido); o repositório guarda apenas números e projetos
+como P01.
 
-- \python tools/evals/export_e1.py\: sorteia as capturas (semente 20261128) e
+- `python tools/evals/export_e1.py`: sorteia as capturas (semente 20261128) e
   grava manifesto, capturas, decisões em vigor e os itens de produção.
-- \python tools/evals/ficha.py\: gera a ficha de rotulagem; as capturas da
-  auditoria vão por último, e 30 blocos têm \o que faltou\ (recall).
-- \python tools/evals/parse_ficha.py\: converte a ficha em \labels.jsonl\ e
-  \expected.jsonl\ e lista as linhas incompletas.
-- \python tools/evals/import_auditoria.py\: preenche, só depois do aviso do
-  usuário, as colunas dos itens marcados \(auditoria-30 #n)\.
-- \cargo test -p application --test extraction_eval -- --ignored\: roda os dois
-  portões. Sem a pasta do ouro, imprimem \skip\ e passam (como no CI). Com o
-  ouro e menos de 90% dos itens rotulados, falham com \incomplete labels\.
-- Trocar o modelo do perfil ou os quatro prompts exige uma rodada gravada: sem
-  uns/<modelo>/<versão>\, o portão falha com
-  \stale: needs live round (<modelo>, <versão>)\.
+- `python tools/evals/ficha.py`: gera a ficha de rotulagem; as capturas da
+  auditoria vão por último, e 30 blocos têm `o que faltou` (recall).
+- `python tools/evals/parse_ficha.py`: converte a ficha em `labels.jsonl` e
+  `expected.jsonl` e lista as linhas incompletas; um valor fora da tabela é
+  erro, não vira `não` em silêncio.
+- `python tools/evals/import_auditoria.py`: preenche, só depois do aviso do
+  usuário, as colunas dos itens marcados `(auditoria-30 #n)`.
+- `cargo test -p application --test extraction_eval -- --ignored`: roda os dois
+  portões. Sem a pasta do ouro, imprimem `skip` e passam (como no CI). Com o
+  ouro e nenhum rótulo, também dão `skip`; entre 0 e 90% dos itens rotulados,
+  falham com `incomplete labels`.
+- Trocar o modelo do perfil ou os quatro prompts exige uma rodada gravada: o
+  portão monta a versão dos quatro prompts e lê o modelo do `ai-profile.json`;
+  sem `runs/<modelo>/<versão>/`, falha com
+  `stale: needs live round (<modelo>, <versão>)`.
 
-Passo 0 (28/11/2026, Haiku, prompt 
-8d0c90\): triagem com 58 chamadas e
+Passo 0 (28/11/2026, Haiku, prompt `348d0c90`): triagem com 58 chamadas e
 355 s, 29/29 decisões reconhecidas e 28/29 não-decisões barradas (0,966; o
-Sonnet em 26/10 fez 21/21 e 28/29 em 203 s); juiz em 90 itens com 5 chamadas e
-106 s, 72 aceitos, 7 descartados e 11 para a pessoa (0,122). Nos 30 itens da
-auditoria, o Haiku concordou com o Sonnet em 23, mandou 3 para a pessoa e
-descartou 4; dos 16 que a pré-avaliação do PM descartaria, aceitou 13.
+Sonnet em 26/10 fez 21/21 e 28/29 em 203 s). Juiz em 90 itens, com a entrada
+da produção: 5 chamadas e 87 s, 1 descartado pelas regras antes do modelo, 73
+aceitos, 6 descartados e 10 para a pessoa (0,112). Nos 30 itens da auditoria,
+o Haiku concordou com o Sonnet em 24, mandou 2 para a pessoa e descartou 4;
+dos 17 que a pré-avaliação do PM descartaria, aceitou 12.

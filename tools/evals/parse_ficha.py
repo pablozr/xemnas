@@ -12,14 +12,19 @@ import os
 import re
 import sys
 
-FICHA = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\evals\ficha-e1.md"
 COMMENT = re.compile(r"<!-- ids: (?P<ids>[^;]*); capture: (?P<capture>[^ ]+) -->")
 
 
 def default_dir():
-    if os.environ.get("XEMNAS_EVAL_DIR"):
-        return os.environ["XEMNAS_EVAL_DIR"]
+    for name in ("XEMNAS_EVALS_DIR", "XEMNAS_EVAL_DIR"):
+        value = os.environ.get(name)
+        if value:
+            return value
     return os.path.join(os.environ.get("LOCALAPPDATA", ""), "xemnas", "evals", "e1")
+
+
+def default_ficha(directory):
+    return os.environ.get("XEMNAS_FICHA") or os.path.join(directory, "ficha-e1.md")
 
 
 def correct(value):
@@ -46,14 +51,14 @@ def duplicate(value):
     original = value.strip()
     text = original.lower()
     if text in ("", "não", "nao", "no", "n"):
-        return None
+        return "no"
     if text in ("mãe", "mae", "parent"):
         return "parent"
     if text.startswith("outra"):
         # O número do bloco mantém a caixa (C01).
         ref = original.split(":", 1)[1].strip() if ":" in original else ""
         return "other" + (":" + ref if ref else "")
-    return None
+    return "invalid"
 
 
 def state(value):
@@ -131,7 +136,13 @@ def parse(path):
                     incomplete.append("linha {}: faltam campos".format(number))
                     continue
                 values = (correct(cor), useful(use), duplicate(dup), state(est), override(jui))
-                if values[0] is None or values[1] is None or values[3] is None or values[4] == "invalid":
+                if (
+                    values[0] is None
+                    or values[1] is None
+                    or values[2] == "invalid"
+                    or values[3] is None
+                    or values[4] == "invalid"
+                ):
                     errors.append("linha {}: valor inválido ({!r})".format(number, cells[2:7]))
                     continue
                 if num := values[3]:
@@ -141,7 +152,7 @@ def parse(path):
                             "capture_id": capture,
                             "correct": values[0],
                             "useful": values[1],
-                            "duplicate": values[2] or "no",
+                            "duplicate": values[2],
                             "state": num,
                             "judge_override": values[4],
                             "note": obs,
@@ -166,9 +177,10 @@ def parse(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ficha", default=FICHA)
+    parser.add_argument("--ficha", default=None)
     parser.add_argument("--dir", default=default_dir())
     args = parser.parse_args()
+    args.ficha = args.ficha or default_ficha(args.dir)
 
     items = {}
     with open(os.path.join(args.dir, "runs", "prod", "items.jsonl"), encoding="utf-8") as handle:

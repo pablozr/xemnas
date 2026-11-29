@@ -78,14 +78,36 @@ fn verdicts(items: &[ItemRow]) -> BTreeMap<String, Verdict> {
         .collect()
 }
 
-/// The run the profile asks for, written by the live round.
-fn current(dir: &Path) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(dir.join("runs").join("current.json")).ok()?;
+/// The model the profile asks for.
+fn profile_model() -> Option<String> {
+    let path = application::paths::AppPaths::from_env().ai_profile;
+    let text = std::fs::read_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    Some((
-        value.get("model")?.as_str()?.to_string(),
-        value.get("version")?.as_str()?.to_string(),
-    ))
+    value.get("model")?.as_str().map(str::to_owned)
+}
+
+/// The four prompts a round is versioned by, in the ADR order.
+fn prompt_version() -> String {
+    application::evals::prompt_version(&[
+        ("TRIAGE_PROMPT", application::extract::TRIAGE_PROMPT),
+        ("SYSTEM_PROMPT", ai_provider::SYSTEM_PROMPT),
+        ("CLAIM_PROMPT", application::claim_suggestions::CLAIM_PROMPT),
+        ("REVIEW_PROMPT", application::auto_approval::REVIEW_PROMPT),
+    ])
+}
+
+/// Every round is recorded under the profile's model and the current prompt
+/// version; a changed model or prompt needs a new live round, as the ADR fixes.
+fn check_round(dir: &Path, gate: &str) {
+    let Some(model) = profile_model() else {
+        println!("skip {gate}: no ai-profile.json to read the model");
+        return;
+    };
+    let version = prompt_version();
+    if !dir.join("runs").join(&model).join(&version).is_dir() {
+        panic!("stale: needs live round ({model}, {version})");
+    }
+    println!("{gate}: live round {model}/{version}");
 }
 
 /// Labels and items of a run, failing when the coverage is under 90%.
@@ -148,6 +170,10 @@ fn extraction_eval_gate() {
         println!("skip extraction_eval: no gold set at {dir:?}");
         return;
     }
+    if labels(&dir).is_empty() {
+        println!("skip extraction_eval: no labels yet (the gate fails between 0 and 90%)");
+        return;
+    }
     let expected = expected(&dir);
     let items = items(&dir);
     let verdicts = verdicts(&items);
@@ -192,15 +218,8 @@ fn extraction_eval_gate() {
     }
 
     // The current model and prompt version need a recorded round.
-    let Some((model, version)) = current(&dir) else {
-        println!("skip extraction_eval: no current run recorded");
-        return;
-    };
-    let run_dir = dir.join("runs").join(&model).join(&version);
-    if !run_dir.exists() {
-        panic!("stale: needs live round ({model}, {version})");
-    }
-    println!("skip extraction_eval: live round {model}/{version} present, prod measured");
+    check_round(&dir, "extraction_eval");
+    println!("extraction_eval: prod measured");
 }
 
 #[test]
@@ -211,6 +230,11 @@ fn judge_eval_gate() {
         println!("skip judge_eval: no gold set at {dir:?}");
         return;
     }
+    if labels(&dir).is_empty() {
+        println!("skip judge_eval: no labels yet (the gate fails between 0 and 90%)");
+        return;
+    }
+    check_round(&dir, "judge_eval");
     let items = items(&dir);
     let floors = floors("judge");
     for era in ["sonnet", "haiku"] {

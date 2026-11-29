@@ -69,6 +69,10 @@ NEEDS_FIXTURE = {
 
 KEEP = re.compile(r'(?:^|\.\.\. )((?:gate |summary |mention |latency|refresh_|build_pack |render |observation_query ).*)')
 
+# Gates whose fixture is the user's label file: an empty file means the labels
+# were not written yet, so the gate skips instead of failing.
+LABELLED = {'extraction eval', 'judge eval'}
+
 
 def package_dir(name):
     meta = json.loads(subprocess.run(
@@ -125,6 +129,12 @@ def main():
         if fixture and not os.path.exists(fixture):
             print(f'skip {gate[0]}')
             print(f'     fixture not generated yet: {fixture}')
+            continue
+        # The E1/E2 gates read the user's labels; with none written yet there is
+        # nothing to measure, and the gate only fails between 0 and 90%.
+        if gate[0] in LABELLED and not os.path.getsize(fixture):
+            print(f'skip {gate[0]}')
+            print(f'     no labels yet: {fixture}')
             continue
         passed, lines, output = run_gate(*gate)
         print(f"{'ok  ' if passed else 'FAIL'} {gate[0]}")

@@ -5,16 +5,30 @@ Só depois de o usuário avisar que terminou. Lê a coluna "final (você)" de
 `juiz?` nas linhas marcadas `(auditoria-30 #n)` da ficha. Não anexa blocos e
 não toca no arquivo da auditoria.
 
-    python tools/evals/import_auditoria.py [--ficha PATH] [--audit PATH]
+    python tools/evals/import_auditoria.py [--ficha PATH] [--audit PATH] [--dir PATH]
 """
 import argparse
 import os
 import re
 import sys
 
-FICHA = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\evals\ficha-e1.md"
-AUDIT = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\auditoria-30.md"
 COMMENT = re.compile(r"<!-- ids: (?P<ids>[^;]*); capture: (?P<capture>[^ ]+) -->")
+
+
+def default_dir():
+    for name in ("XEMNAS_EVALS_DIR", "XEMNAS_EVAL_DIR"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "xemnas", "evals", "e1")
+
+
+def default_ficha(directory):
+    return os.environ.get("XEMNAS_FICHA") or os.path.join(directory, "ficha-e1.md")
+
+
+def default_audit(directory):
+    return os.environ.get("XEMNAS_AUDIT") or os.path.join(directory, "auditoria-30.md")
 
 
 def final_column(path):
@@ -80,9 +94,12 @@ def state(error, observation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ficha", default=FICHA)
-    parser.add_argument("--audit", default=AUDIT)
+    parser.add_argument("--ficha", default=None)
+    parser.add_argument("--audit", default=None)
+    parser.add_argument("--dir", default=default_dir())
     args = parser.parse_args()
+    args.ficha = args.ficha or default_ficha(args.dir)
+    args.audit = args.audit or default_audit(args.dir)
 
     finals = final_column(args.audit)
     if not any(correct(cor) and useful(use) for cor, use, _, _ in finals.values()):

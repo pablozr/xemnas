@@ -1264,54 +1264,18 @@ where
             return;
         }
         let now = now_rfc3339();
-        let live: Vec<(String, BTreeSet<String>)> =
-            ClaimStore::project_claims(&self.store, project_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|claim| {
-                    claim
-                        .valid_until
-                        .as_deref()
-                        .is_none_or(|end| end > now.as_str())
-                })
-                .map(|claim| {
-                    let concepts = concepts(&claim.statement);
-                    (claim.statement, concepts)
-                })
-                .collect();
-        let mut kept: Vec<(String, BTreeSet<String>)> = Vec::new();
-        for item in items.iter_mut() {
-            let Some(own) = item.rule.take() else {
-                continue;
-            };
-            let mut scored: Vec<(f64, &str)> = live
-                .iter()
-                .map(|(statement, other)| (concept_overlap(&own, other), statement.as_str()))
-                .collect();
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let best = scored.first().copied().unwrap_or((0.0, ""));
-            if best.0 >= DUPLICATE_AT {
-                item.triage = Triage::Discard(AppReason::RepeatsLiveRule(clip(best.1, 120)));
-                continue;
-            }
-            if let Some((_, earlier)) = kept
-                .iter()
-                .map(|(title, other)| (concept_overlap(&own, other), title))
-                .find(|(likeness, _)| *likeness >= DUPLICATE_AT)
-            {
-                item.triage = Triage::Discard(AppReason::RepeatsPendingRule(clip(earlier, 120)));
-                continue;
-            }
-            if best.0 >= SIMILAR_AT {
-                item.similar_rules = scored
-                    .iter()
-                    .filter(|(likeness, _)| *likeness >= NEIGHBOR_AT)
-                    .take(RULE_NEIGHBORS)
-                    .map(|(_, statement)| (*statement).to_owned())
-                    .collect();
-            }
-            kept.push((item.title.clone(), own));
-        }
+        let live: Vec<String> = ClaimStore::project_claims(&self.store, project_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|claim| {
+                claim
+                    .valid_until
+                    .as_deref()
+                    .is_none_or(|end| end > now.as_str())
+            })
+            .map(|claim| claim.statement)
+            .collect();
+        compare_against_rules(items, &live);
     }
 
     /// Accepts or discards one item through the use case a person's press
@@ -1723,23 +1687,91 @@ pub struct JudgeItem {
     pub title: String,
     /// The compact text, as production builds it.
     pub text: String,
+    /// Whether production would review it as a candidate or a claim.
+    pub kind: ItemKind,
     /// The question of a candidate decision, to look for decisions in force
     /// that resemble it.
     pub near: Option<String>,
+    /// The statement a rule or claim is compared by; `None` for a decision.
+    pub rule: Option<String>,
 }
 
-/// The judge's `(system, user, ids)` for `items` and the decisions in force,
-/// exactly as a production review call builds it.
+/// Marks the items that repeat a rule in force, exactly as production does,
+/// and carries the closest neighbors of a similar one to the judge.
+fn compare_against_rules(items: &mut [Item], live: &[String]) {
+    if items.iter().all(|item| item.rule.is_none()) {
+        return;
+    }
+    let live: Vec<(String, BTreeSet<String>)> = live
+        .iter()
+        .map(|statement| (statement.clone(), concepts(statement)))
+        .collect();
+    let mut kept: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for item in items.iter_mut() {
+        let Some(own) = item.rule.take() else {
+            continue;
+        };
+        let mut scored: Vec<(f64, &str)> = live
+            .iter()
+            .map(|(statement, other)| (concept_overlap(&own, other), statement.as_str()))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let best = scored.first().copied().unwrap_or((0.0, ""));
+        if best.0 >= DUPLICATE_AT {
+            item.triage = Triage::Discard(AppReason::RepeatsLiveRule(clip(best.1, 120)));
+            continue;
+        }
+        if let Some((_, earlier)) = kept
+            .iter()
+            .map(|(title, other)| (concept_overlap(&own, other), title))
+            .find(|(likeness, _)| *likeness >= DUPLICATE_AT)
+        {
+            item.triage = Triage::Discard(AppReason::RepeatsPendingRule(clip(earlier, 120)));
+            continue;
+        }
+        if best.0 >= SIMILAR_AT {
+            item.similar_rules = scored
+                .iter()
+                .filter(|(likeness, _)| *likeness >= NEIGHBOR_AT)
+                .take(RULE_NEIGHBORS)
+                .map(|(_, statement)| (*statement).to_owned())
+                .collect();
+        }
+        kept.push((item.title.clone(), own));
+    }
+}
+
+/// One judge call built from standalone items: the prompts, the ids the model
+/// answers by and which items each id stands for.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct JudgeCall {
+    /// The system prompt.
+    pub system: String,
+    /// The user message.
+    pub user: String,
+    /// `I1`, `I2`… in the order of `asked`.
+    pub ids: Vec<String>,
+    /// Item ids sent to the judge, in the order `ids` names them.
+    pub asked: Vec<String>,
+    /// Items that repeat a live rule: production settles them by the rules, so
+    /// they are not sent to the judge.
+    pub discarded: Vec<String>,
+}
+
+/// Builds the judge's call for `items`, the rules in force and the decisions
+/// in force, as a production review call builds it.
 #[doc(hidden)]
 pub fn judge_request(
     items: &[JudgeItem],
     in_force: &[StoredDecision],
+    live_rules: &[String],
     language: OutputLanguage,
-) -> (String, String, Vec<String>) {
-    let batch: Vec<Item> = items
+) -> JudgeCall {
+    let mut batch: Vec<Item> = items
         .iter()
         .map(|item| Item {
-            kind: ItemKind::Candidate,
+            kind: item.kind,
             id: item.id.clone(),
             title: item.title.clone(),
             text: item.text.clone(),
@@ -1747,14 +1779,30 @@ pub fn judge_request(
             triage: Triage::Ask,
             ai_link: false,
             near: item.near.clone(),
-            rule: None,
+            rule: item.rule.as_deref().map(concepts),
             similar_rules: Vec::new(),
         })
         .collect();
-    let ids: Vec<String> = (1..=batch.len()).map(|at| format!("I{at}")).collect();
-    let batch: Vec<&Item> = batch.iter().collect();
+    compare_against_rules(&mut batch, live_rules);
+    let mut discarded = Vec::new();
+    let mut asked: Vec<Item> = Vec::new();
+    for item in batch {
+        if item.triage == Triage::Ask {
+            asked.push(item);
+        } else if matches!(item.triage, Triage::Discard(_)) {
+            discarded.push(item.id);
+        }
+    }
+    let ids: Vec<String> = (1..=asked.len()).map(|at| format!("I{at}")).collect();
+    let batch: Vec<&Item> = asked.iter().collect();
     let (user, _, _) = review_message(language, &ids, &batch, in_force);
-    (REVIEW_PROMPT.to_string(), user, ids)
+    JudgeCall {
+        system: REVIEW_PROMPT.to_string(),
+        user,
+        ids,
+        asked: asked.into_iter().map(|item| item.id).collect(),
+        discarded,
+    }
 }
 
 /// The text the judge sees for a candidate decision, as production builds it.

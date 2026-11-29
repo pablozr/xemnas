@@ -12,3 +12,4 @@ adapters/opencode/dist/
 
 __pycache__/
 *.pyc
+*.log

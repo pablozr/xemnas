@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use application::analysis::ExtractorFactory;
 use application::auto_approval::{
-    judge_candidate_text, judge_claim_text, judge_request, parse_verdicts, review_schema,
+    judge_candidate_text, judge_claim_text, judge_request, parse_verdicts, review_schema, ItemKind,
     JudgeItem, Verdict, BATCH, REVIEW_PROMPT,
 };
 use application::claim_suggestions::CLAIM_PROMPT;
@@ -28,8 +28,8 @@ use application::profile::{AiSettings, FileProfileStore};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
-/// Where the PM audit lives, read-only.
-const AUDIT: &str = r"C:\Users\Pablo\OpenBot\Shared\design\xemnas\core\auditoria-30.md";
+/// Where the PM audit lives, read-only; `XEMNAS_AUDIT` points to it.
+const AUDIT_ENV: &str = "XEMNAS_AUDIT";
 /// Seed of the 60 sampled items.
 const SEED: &str = "20261128";
 /// Calls after which a round where every call failed stops.
@@ -41,7 +41,10 @@ struct Row {
     project_id: String,
     title: String,
     text: String,
+    kind: ItemKind,
     near: Option<String>,
+    /// The statement production compares a rule or a claim by.
+    rule: Option<String>,
     /// The parent decision of a claim.
     parent: Option<String>,
     /// The candidate id, for a candidate.
@@ -71,24 +74,40 @@ fn stored_verdict(db: &Connection, id: &str) -> Option<Verdict> {
 
 fn candidate_row(db: &Connection, id: &str) -> Option<Row> {
     db.query_row(
-        "SELECT id, project_id, question, choice, rationale, confidence \
+        "SELECT id, project_id, question, choice, rationale, confidence, kind, evidence_refs \
          FROM decision_candidates WHERE id = ?1",
         [id],
         |row| {
             let question: String = row.get(2)?;
+            let choice: String = row.get(3)?;
+            let kind: String = row.get(6)?;
+            let evidence: String = row.get(7)?;
+            let sources = serde_json::from_str::<Vec<serde_json::Value>>(&evidence)
+                .map(|refs| refs.len())
+                .unwrap_or(0);
             Ok(Row {
                 item_id: row.get(0)?,
                 project_id: row.get(1)?,
                 title: question.clone(),
                 text: judge_candidate_text(
-                    "decision",
+                    &kind,
                     &question,
-                    &row.get::<_, String>(3)?,
+                    &choice,
                     &row.get::<_, String>(4)?,
                     row.get::<_, f64>(5)?,
-                    "captured",
+                    &sources.to_string(),
                 ),
-                near: Some(question),
+                kind: ItemKind::Candidate,
+                // Production looks for similar decisions only for a decision,
+                // and compares a rule by its statement (its choice).
+                near: (kind == "decision").then(|| question.clone()),
+                rule: (kind == "rule").then(|| {
+                    if choice.trim().is_empty() {
+                        question.clone()
+                    } else {
+                        choice.clone()
+                    }
+                }),
                 parent: None,
                 candidate: id.to_string(),
             })
@@ -106,23 +125,41 @@ fn claim_row(db: &Connection, id: &str) -> Option<Row> {
         [id],
         |row| {
             let parent_question: Option<String> = row.get(6)?;
+            let statement: String = row.get(3)?;
             Ok(Row {
                 item_id: row.get(0)?,
                 project_id: row.get(1)?,
-                title: row.get(3)?,
+                title: statement.clone(),
                 text: judge_claim_text(
                     &row.get::<_, String>(2)?,
-                    &row.get::<_, String>(3)?,
+                    &statement,
                     &row.get::<_, String>(4)?,
                     &parent_question.clone().unwrap_or_default(),
                 ),
+                kind: ItemKind::Claim,
                 near: None,
+                rule: Some(statement),
                 parent: row.get::<_, Option<String>>(5)?,
                 candidate: String::new(),
             })
         },
     )
     .ok()
+}
+
+/// The statements of the rules in force in a project, as the review pipeline
+/// reads them (`context_claims` not closed yet).
+fn live_rules(db: &Connection, project_id: &str) -> Vec<String> {
+    let Ok(mut statement) = db.prepare(
+        "SELECT statement FROM context_claims WHERE project_id = ?1 \
+           AND (valid_until IS NULL OR valid_until > strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    ) else {
+        return Vec::new();
+    };
+    statement
+        .query_map([project_id], |row| row.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
 }
 
 fn audit_ids(path: &Path) -> Vec<String> {
@@ -242,7 +279,10 @@ fn live_judge_agreement() {
         .authorized(&profile, secret, &settings)
         .expect("authorized provider");
 
-    let audit = Path::new(AUDIT);
+    let Some(audit_path) = std::env::var_os(AUDIT_ENV) else {
+        panic!("set {AUDIT_ENV} to the path of auditoria-30.md");
+    };
+    let audit = Path::new(&audit_path);
     let audit_ids = audit_ids(audit);
     assert_eq!(audit_ids.len(), 30, "the audit must list 30 item ids");
     let labels = pm_labels(audit);
@@ -332,11 +372,12 @@ fn live_judge_agreement() {
         ("REVIEW_PROMPT", REVIEW_PROMPT),
     ]);
     let mut answers: Vec<(String, Verdict)> = Vec::new();
-    let (mut calls, mut chars, mut failures) = (0usize, 0usize, 0usize);
+    let (mut calls, mut chars, mut failures, mut by_rules) = (0usize, 0usize, 0usize, 0usize);
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let started = std::time::Instant::now();
     for (project, rows) in &by_project {
         let force = in_force(&db, project);
+        let live = live_rules(&db, project);
         for chunk in rows.chunks(BATCH) {
             let items: Vec<JudgeItem> = chunk
                 .iter()
@@ -344,7 +385,9 @@ fn live_judge_agreement() {
                     id: row.item_id.clone(),
                     title: row.title.clone(),
                     text: row.text.clone(),
+                    kind: row.kind,
                     near: row.near.clone(),
+                    rule: row.rule.clone(),
                 })
                 .collect();
             // The item itself and what was born from it are not "in force".
@@ -366,19 +409,35 @@ fn live_judge_agreement() {
                 })
                 .cloned()
                 .collect();
-            let (system, user, batch_ids) = judge_request(&items, &force, OutputLanguage::ENGLISH);
+            // A rule already settled in the ledger is the item itself, not a
+            // rule in force that it repeats: production would not see it as
+            // pending.
+            let own_rules: Vec<&str> = chunk.iter().filter_map(|row| row.rule.as_deref()).collect();
+            let rules: Vec<String> = live
+                .iter()
+                .filter(|rule| !own_rules.iter().any(|own| own.trim() == rule.trim()))
+                .cloned()
+                .collect();
+            let call = judge_request(&items, &force, &rules, OutputLanguage::ENGLISH);
+            by_rules += call.discarded.len();
             calls += 1;
-            chars += system.chars().count() + user.chars().count();
-            match model.complete(&system, &user, "approval_verdicts", &review_schema()) {
+            chars += call.system.chars().count() + call.user.chars().count();
+            match model.complete(
+                &call.system,
+                &call.user,
+                "approval_verdicts",
+                &review_schema(),
+            ) {
                 Ok(answer) => {
-                    for judged in parse_verdicts(&answer, &batch_ids) {
+                    for judged in parse_verdicts(&answer, &call.ids) {
                         if let Some(at) = judged
                             .id
                             .strip_prefix('I')
                             .and_then(|number| number.parse::<usize>().ok())
+                            .and_then(|at| at.checked_sub(1))
                         {
-                            if let Some(row) = at.checked_sub(1).and_then(|at| chunk.get(at)) {
-                                answers.push((row.item_id.clone(), judged.verdict));
+                            if let Some(item_id) = call.asked.get(at) {
+                                answers.push((item_id.clone(), judged.verdict));
                             }
                         }
                     }
@@ -401,7 +460,7 @@ fn live_judge_agreement() {
     let elapsed = started.elapsed().as_secs();
     println!(
         "live judge model={:?} version={version} calls={calls} input_chars={chars} \
-         est_tokens={} seconds={elapsed} errors={errors:?}",
+         est_tokens={} seconds={elapsed} discarded_by_rules={by_rules} errors={errors:?}",
         profile.model,
         chars / 4
     );
@@ -449,7 +508,8 @@ fn live_judge_agreement() {
     println!("judge vs pm matrix (rows pm, cols haiku) = {pm_matrix:?}");
 
     // Record the verdicts, never the text.
-    if let Some(dir) = std::env::var_os("XEMNAS_EVAL_DIR")
+    if let Some(dir) = std::env::var_os("XEMNAS_EVALS_DIR")
+        .or_else(|| std::env::var_os("XEMNAS_EVAL_DIR"))
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA")
@@ -467,7 +527,7 @@ fn live_judge_agreement() {
         }
         let _ = std::fs::write(run.join("judge_step0.jsonl"), body);
         let summary = format!(
-            "{{\"version\":\"{version}\",\"calls\":{calls},\"chars\":{chars},\"seconds\":{elapsed},\"answers\":{},\"accepted\":{accepted},\"human\":{human}}}\n",
+            "{{\"version\":\"{version}\",\"calls\":{calls},\"chars\":{chars},\"seconds\":{elapsed},\"answers\":{},\"accepted\":{accepted},\"human\":{human},\"discarded_by_rules\":{by_rules}}}\n",
             answers.len()
         );
         let _ = std::fs::write(run.join("judge_step0.json"), summary);

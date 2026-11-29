@@ -54,6 +54,19 @@ def test_invalid_value_is_an_error(tmp_path):
     assert errors and "valor inválido" in errors[0]
 
 
+def test_invalid_duplicate_is_an_error(tmp_path):
+    text = FICHA.replace("| S | N | não | vigente |", "| S | N | sim | vigente |")
+    _, _, _, errors = parse_ficha.parse(write(tmp_path, text))
+    assert errors and "valor inválido" in errors[0]
+
+
+def test_empty_duplicate_is_no(tmp_path):
+    text = FICHA.replace("| S | N | não | vigente |", "| S | N |  | vigente |")
+    labels, _, _, errors = parse_ficha.parse(write(tmp_path, text))
+    assert errors == []
+    assert labels[0]["duplicate"] == "no"
+
+
 def test_incomplete_row_is_listed(tmp_path):
     text = FICHA.replace("| S | N | não | vigente |", "| S |  |  |  |")
     _, _, incomplete, errors = parse_ficha.parse(write(tmp_path, text))
