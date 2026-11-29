@@ -45,6 +45,28 @@ mod demo;
 extern "C" {}
 
 fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.iter().any(|argument| argument == "--version") {
+        println!("xemnas {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if let Some(index) = arguments
+        .iter()
+        .position(|argument| argument == "--register-project")
+    {
+        std::process::exit(register_project(
+            arguments.get(index + 1).map(String::as_str),
+        ));
+    }
+    if let Some(index) = arguments
+        .iter()
+        .position(|argument| argument == "--autostart")
+    {
+        std::process::exit(autostart(arguments.get(index + 1).map(String::as_str)));
+    }
+    // Resident core without a window (ADR-0019): the API, the jobs workers and
+    // the reconciler keep running; the shell opens when it is asked to.
+    let background = arguments.iter().any(|argument| argument == "--background");
     if let Err(error) = telemetry::init() {
         eprintln!("telemetry init failed: {error}");
     }
@@ -105,6 +127,25 @@ fn main() {
     }
 
     let paths = application::AppPaths::from_env();
+    // One owner per database (ADR-0019): the second launch asks the resident
+    // process to show the window and leaves, never opening a second store.
+    let _instance_lock = match acquire_instance_lock(&paths.runtime_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            if show_running_instance(&paths.runtime_dir) {
+                println!("xemnas is already running; asked it to show the window");
+                return;
+            }
+            eprintln!(
+                "xemnas is already running, but its API did not answer; not opening a second copy"
+            );
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("could not lock the instance file: {error}");
+            std::process::exit(1);
+        }
+    };
     let store = match SqliteStore::open(&paths.database) {
         Ok(store) => store,
         Err(error) => {
@@ -133,6 +174,16 @@ fn main() {
             return;
         }
     };
+
+    // Context request rows live for 90 days: enough for a long dogfood window,
+    // short enough that the audit cannot pile up forever.
+    if let Err(error) = application::injection::InjectionStore::prune_context_requests(&store, 90) {
+        tracing::warn!(
+            error = %error,
+            operation = "context_requests_prune",
+            "could not prune context requests"
+        );
+    }
 
     let mut jobs = application::jobs::Jobs::new(store.clone());
     // Every job lane shares one cap on concurrent provider calls.
@@ -436,11 +487,39 @@ fn main() {
     // only logs (MVP-SPEC §14 - an integration problem never blocks the app).
     drain_outbox(&store, &paths.outbox_dir);
 
+    // The resident process answers `/v1/app/show` through this channel: the
+    // main thread owns the window, the API thread only asks.
+    let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+    let show_window: local_api::ShowWindow = std::sync::Arc::new(move || {
+        let _ = show_tx.send(());
+    });
+    // A second launch with `--register-project` delegates here, so only the
+    // resident process ever writes the database.
+    let register_service: local_api::RegisterProject = {
+        let store = store.clone();
+        let outbox = paths.outbox_dir.clone();
+        std::sync::Arc::new(move |directory: &str| {
+            match register_with_injection(&store, directory) {
+                Ok(message) => {
+                    drain_outbox(&store, &outbox);
+                    Ok(message)
+                }
+                Err(message) => Err(message),
+            }
+        })
+    };
+
     // The local API shares the process lifetime: it runs on its own Tokio
     // runtime thread beside the jobs worker, and a startup failure is logged
     // while the window still opens (MVP-SPEC §14 - a broken integration must
     // never block the rest of the app).
-    let api = match start_local_api(store.clone(), &paths.runtime_dir, routing.clone()) {
+    let api = match start_local_api(
+        store.clone(),
+        &paths.runtime_dir,
+        routing.clone(),
+        Some(show_window),
+        Some(register_service),
+    ) {
         Ok(api) => Some(api),
         Err(error) => {
             tracing::error!(
@@ -468,26 +547,46 @@ fn main() {
                 protocol_version: local_api::PROTOCOL_VERSION,
             }),
     };
-    let services = settings_services(
-        Box::new(settings.clone()),
-        provider_ports(&chatgpt),
-        Some(&store),
-        environment,
-        settings,
-    );
-    let overview = overview_api(ai_settings(&paths.ai_profile), chatgpt.clone());
-    let reviewer = review_api(ai_settings(&paths.ai_profile), chatgpt.clone());
-    let approvals: ApprovalsFactory = Box::new(move |_| judge);
-    run_shell_mode(
-        Ok(store),
-        services,
-        overview,
-        reviewer,
-        approvals,
-        false,
-        capture,
-        Some(routing),
-    );
+    let judge = judge.clone();
+    let open_shell = |store: &SqliteStore| {
+        let settings = ai_settings(&paths.ai_profile);
+        let services = settings_services(
+            Box::new(settings.clone()),
+            provider_ports(&chatgpt),
+            Some(store),
+            environment.clone(),
+            settings.clone(),
+        );
+        let overview = overview_api(settings.clone(), chatgpt.clone());
+        let reviewer = review_api(settings, chatgpt.clone());
+        let judge = judge.clone();
+        let approvals: ApprovalsFactory = Box::new(move |_| judge.clone());
+        run_shell_mode(
+            Ok(store.clone()),
+            services,
+            overview,
+            reviewer,
+            approvals,
+            false,
+            capture,
+            Some(routing.clone()),
+        );
+    };
+
+    // A resident process drains on its own, even with the window closed.
+    let _drain = spawn_periodic_drain(store.clone(), paths.outbox_dir.clone());
+
+    if background {
+        tracing::info!(operation = "background", "core running without a window");
+        while show_rx.recv().is_ok() {
+            open_shell(&store);
+            // Requests that arrived while the window was open must not reopen
+            // it one by one after it closes.
+            while show_rx.try_iter().next().is_some() {}
+        }
+    } else {
+        open_shell(&store);
+    }
 
     // Graceful shutdown mirrors startup: stop the API first so the discovery
     // and per-session token files are removed, then stop the jobs worker.
@@ -1139,6 +1238,128 @@ fn analyze_capture(
     }
 }
 
+/// `--register-project <dir>`: registers a folder and drains the outbox, so the
+/// captures quarantined for it are imported without opening the window.
+///
+/// A folder that does not exist and one that is already registered both end
+/// with code 0 and a clear message: the command is safe to repeat.
+fn register_project(directory: Option<&str>) -> i32 {
+    let Some(directory) = directory else {
+        eprintln!("usage: xemnas --register-project <directory>");
+        return 2;
+    };
+    let paths = application::AppPaths::from_env();
+    // With the resident process alive, only it may touch the database: the
+    // command asks it through `/v1/projects` instead of opening a second store.
+    match acquire_instance_lock(&paths.runtime_dir) {
+        Ok(Some(_lock)) => register_project_direct(&paths, directory),
+        Ok(None) => match register_running_instance(&paths.runtime_dir, directory) {
+            Ok(message) => {
+                println!("{message}");
+                0
+            }
+            Err(message) => {
+                eprintln!("register-project: {message}");
+                1
+            }
+        },
+        Err(error) => {
+            eprintln!("register-project: {error}");
+            1
+        }
+    }
+}
+
+/// Registers directly in this process; the caller holds the instance lock.
+fn register_project_direct(paths: &application::AppPaths, directory: &str) -> i32 {
+    let store = match SqliteStore::open(&paths.database) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("register-project: cannot open the database: {error}");
+            return 1;
+        }
+    };
+    match register_with_injection(&store, directory) {
+        Ok(message) => {
+            println!("{message}");
+            drain_outbox(&store, &paths.outbox_dir);
+            0
+        }
+        Err(message) => {
+            eprintln!("register-project: {message}");
+            1
+        }
+    }
+}
+
+/// Registers `directory` and leaves context injection on for the project.
+fn register_with_injection(store: &SqliteStore, directory: &str) -> Result<String, String> {
+    use application::context_settings::{ContextMode, ContextSettings};
+    let projects = application::projects::Projects::new(store.clone());
+    match projects.register(directory) {
+        Ok(project) => {
+            let _ = ContextSettings::new(store.clone()).set(
+                project.id().as_str(),
+                ContextMode::Inject,
+                None,
+            );
+            Ok(format!("registered {}", project.location()))
+        }
+        Err(application::projects::ProjectError::AlreadyRegistered) => {
+            if let Ok(Some(record)) =
+                application::projects::find_project_by_directory(store, directory)
+            {
+                let _ =
+                    ContextSettings::new(store.clone()).set(&record.id, ContextMode::Inject, None);
+            }
+            Ok(format!("already registered: {directory}"))
+        }
+        Err(application::projects::ProjectError::InvalidLocation) => {
+            Ok(format!("folder does not exist: {directory}"))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Delegates a registration to the resident process's `/v1/projects` route.
+fn register_running_instance(
+    runtime_dir: &std::path::Path,
+    directory: &str,
+) -> Result<String, String> {
+    let read = |name: &str| {
+        std::fs::read_to_string(runtime_dir.join(name)).map_err(|error| error.to_string())
+    };
+    let discovery: serde_json::Value =
+        serde_json::from_str(&read("discovery.json")?).map_err(|error| error.to_string())?;
+    let port = discovery["port"]
+        .as_u64()
+        .ok_or_else(|| "discovery.json has no port".to_string())?;
+    let token = read("api-token")?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/projects"))
+        .bearer_auth(token.trim())
+        .json(&serde_json::json!({ "directory": directory }))
+        .send()
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let body: serde_json::Value = response.json().unwrap_or_default();
+    if status.is_success() {
+        body["message"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "unexpected response from the running app".to_string())
+    } else {
+        Err(body["error"]
+            .as_str()
+            .unwrap_or("the running app refused the folder")
+            .to_string())
+    }
+}
+
 /// Imports pending outbox items into the store (MVP-SPEC §7.2).
 ///
 /// The root is `XEMNAS_OUTBOX_DIR` or `<data>/outbox`, matching the adapter.
@@ -1186,6 +1407,8 @@ fn start_local_api(
     store: SqliteStore,
     runtime_dir: &std::path::Path,
     routing: Arc<application::context_routing::RoutingLookup>,
+    show: Option<local_api::ShowWindow>,
+    register_project: Option<local_api::RegisterProject>,
 ) -> Result<local_api::RunningApi, local_api::ApiServerError> {
     let use_case = std::sync::Arc::new(application::captures::CaptureIngest::new(store.clone()));
     let mut config = local_api::ApiServerConfig::new(use_case, runtime_dir);
@@ -1196,7 +1419,137 @@ fn start_local_api(
     config.services.agent = Some(std::sync::Arc::new(
         application::agent_access::AgentAccess::new(store).with_routing(Some(routing)),
     ));
+    config.services.show = show;
+    config.services.register_project = register_project;
     local_api::ApiServer::start(config)
+}
+
+/// Takes the single-instance lock; `None` means another process owns it.
+fn acquire_instance_lock(runtime_dir: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(runtime_dir)?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(runtime_dir.join("app.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Asks the resident instance to show its window through its own API.
+fn show_running_instance(runtime_dir: &std::path::Path) -> bool {
+    let read = |name: &str| std::fs::read_to_string(runtime_dir.join(name)).ok();
+    let Some(discovery) = read("discovery.json")
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    else {
+        return false;
+    };
+    let Some(port) = discovery["port"].as_u64() else {
+        return false;
+    };
+    let Some(token) = read("api-token") else {
+        return false;
+    };
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .post(format!("http://127.0.0.1:{port}/v1/app/show"))
+        .bearer_auth(token.trim())
+        .send()
+        .is_ok_and(|response| response.status().is_success())
+}
+
+/// Drains the outbox every `XEMNAS_DRAIN_INTERVAL_SECS` (default 10 minutes).
+fn spawn_periodic_drain(
+    store: SqliteStore,
+    outbox: std::path::PathBuf,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let seconds = std::env::var("XEMNAS_DRAIN_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds >= 5)
+            .unwrap_or(10 * 60);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            drain_outbox(&store, &outbox);
+        }
+    })
+}
+
+/// `--autostart on|off|status`: the logon entry of the resident process.
+fn autostart(command: Option<&str>) -> i32 {
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    match command.unwrap_or("status") {
+        "on" => {
+            let Ok(executable) = std::env::current_exe() else {
+                eprintln!("autostart: cannot resolve the current executable");
+                return 1;
+            };
+            let value = autostart_value(&executable);
+            let status = std::process::Command::new("reg")
+                .args([
+                    "add", KEY, "/v", "xemnas", "/t", "REG_SZ", "/d", &value, "/f",
+                ])
+                .status();
+            match status {
+                Ok(status) if status.success() => {
+                    println!("autostart: logon entry set to {value}");
+                    0
+                }
+                _ => {
+                    eprintln!("autostart: could not write the logon entry");
+                    1
+                }
+            }
+        }
+        "off" => {
+            let status = std::process::Command::new("reg")
+                .args(["delete", KEY, "/v", "xemnas", "/f"])
+                .status();
+            match status {
+                Ok(status) if status.success() => {
+                    println!("autostart: logon entry removed");
+                    0
+                }
+                _ => {
+                    println!("autostart: there was no logon entry");
+                    0
+                }
+            }
+        }
+        "status" => {
+            let output = std::process::Command::new("reg")
+                .args(["query", KEY, "/v", "xemnas"])
+                .output();
+            match output {
+                Ok(output) if output.status.success() => {
+                    print!("{}", String::from_utf8_lossy(&output.stdout));
+                    0
+                }
+                _ => {
+                    println!("autostart: off");
+                    0
+                }
+            }
+        }
+        other => {
+            eprintln!("autostart: unknown option {other}; use on, off or status");
+            2
+        }
+    }
+}
+
+/// The command line stored in the logon entry.
+fn autostart_value(executable: &std::path::Path) -> String {
+    format!("\"{}\" --background", executable.display())
 }
 
 /// Every shortcut of the shell, in precedence order (later wins among equal
@@ -1305,6 +1658,34 @@ mod tests {
         ] {
             assert!(parse_window_size(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn the_autostart_entry_quotes_the_executable_and_runs_in_background() {
+        let value = autostart_value(std::path::Path::new(r"C:\Program Files\xemnas\xemnas.exe"));
+        assert_eq!(
+            value,
+            r#""C:\Program Files\xemnas\xemnas.exe" --background"#
+        );
+    }
+
+    #[test]
+    fn a_second_instance_cannot_take_the_lock() {
+        let directory =
+            std::env::temp_dir().join(format!("xemnas-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let first = acquire_instance_lock(&directory)
+            .expect("first")
+            .expect("the first instance locks");
+        assert!(
+            acquire_instance_lock(&directory).expect("second").is_none(),
+            "a second handle must not lock the same file"
+        );
+        drop(first);
+        assert!(acquire_instance_lock(&directory)
+            .expect("after release")
+            .is_some());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

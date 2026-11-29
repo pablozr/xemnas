@@ -17,22 +17,39 @@ Metric definitions follow the in-app Diagnostics (storage-sqlite/src/diagnostics
 latency is candidate `created_at` minus capture `received_at`; review time is
 decision `confirmed_at` minus candidate `created_at`; noise is dismissed over
 decided (accepted, edited_and_accepted, dismissed); losses are failed jobs and
-failed/skipped assessments. Rejected counts the files in `outbox/rejected/` per local
+assessments that actually failed (a skipped analysis is not a loss). Rejected counts
+the files in `outbox/rejected/` per local
 day of their `rejected_at` (captures the app refused, never in the database); the line
 below the table gives the outbox right now: pending files (waiting for the app to open,
 oldest by `observed_at`, else file mtime) and rejected files per reason code. Only
-counts and codes are read from the outbox; the quarantine (`unregistered/`) adds
-"Aguardando registro: <folder name> (N)" per root. Percentiles use the same nearest-rank rule
+counts and codes are read from the outbox; a rejected diagnostic may also carry
+`canonical_path` and `project_candidate`, which this report ignores (only `code`
+enters the document). The quarantine (`unregistered/`) adds only
+"Aguardando registro: N capturas em M pasta(s)." — never a folder name.
+Percentiles use the same nearest-rank rule
 (index = round((n - 1) * p)). Days are local-time days; the database stores UTC.
+
+Session coverage compares, per local day, the Claude Code transcripts modified
+that day (`~/.claude/projects/**/*.jsonl`, without `subagents/`) with the hook
+checkpoints modified that day (`adapter/claude-code/*.json`) **by session id**:
+a checkpoint counts only when the same session also has a transcript that day,
+so a backfill cannot inflate the number, and coverage never exceeds 100%. Agent
+sessions (OpenBot) and temporary/scratch folders leave both the denominator and
+the injection count. A day with sessions and no
+capture stays in the table with 0%. The alarm line below the table appears when
+the `install-hooks --check` equivalent fails, when an installed binary is more
+than 7 days older than the last `apps/` commit, or when a day has coverage
+below 50%. Only counts enter the document, never a path or a session id.
 """
 
 import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 START = "<!-- dogfood:auto:start -->"
@@ -44,7 +61,10 @@ HEADER = [
     "Dia", "Capturas", "Candidatos", "Confirmados", "Descartados", "Ruído",
     "Auto", "Desfeitos", "Latência p50/p95", "Revisão p50/p95",
     "Injeções", "Tokens", "Omitidos", "MCP", "MCP respondidas", "Rejeitadas", "Perdas",
+    "Sessões", "Vistas", "Cobertura",
 ]
+
+HOOKS = (("UserPromptSubmit", "prompt"), ("Stop", "stop"), ("SessionEnd", "session-end"))
 
 
 def default_db():
@@ -118,7 +138,7 @@ def collect(db, tz):
     count("SELECT created_at, tokens FROM context_injections", "tokens", True)
     count("SELECT created_at, omitted FROM context_injections", "omitted", True)
     count("SELECT updated_at FROM jobs WHERE state = 'failed'", "lost")
-    count("SELECT finished_at FROM assessments WHERE outcome IN ('failed','skipped')", "lost")
+    count("SELECT finished_at FROM assessments WHERE outcome = 'failed'", "lost")
 
     latency = (
         "SELECT dc.created_at, r.received_at FROM decision_candidates dc "
@@ -169,6 +189,182 @@ def count_rejected(outbox, tz, days):
             days[day]["rejected"] += 1
 
 
+def mtime_day(path, tz):
+    """Local date of a file's modification time, or None."""
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz).date().isoformat()
+    except OSError:
+        return None
+
+
+# Sessions that never count for coverage or injection: OpenBot agents, the
+# transient scratch/temp folders and their worktrees.
+EXCLUDED_CWD_MARKERS = (
+    "/openbot/agents/",
+    "/appdata/local/temp/",
+    "/appdata/roaming/claude/scratch-workspaces/",
+    "/appdata/local/claude-data/",
+    "/.t3/",
+)
+
+
+def session_identity(path):
+    """`(session_id, cwd)` from the first lines; the file stem is the fallback."""
+    session = path.stem
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace") as handle:
+            for _ in range(50):
+                line = handle.readline()
+                if not line:
+                    break
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                session_id = value.get("sessionId")
+                if isinstance(session_id, str) and session_id:
+                    session = session_id
+                cwd = value.get("cwd")
+                if isinstance(cwd, str) and cwd:
+                    return session, cwd
+    except OSError:
+        return None
+    return session, None
+
+
+def excluded_session(cwd):
+    """Whether the session's working directory is an agent or a temporary one."""
+    if not isinstance(cwd, str):
+        return False
+    text = cwd.replace("\\", "/").lower()
+    return any(marker in text for marker in EXCLUDED_CWD_MARKERS)
+
+
+def coverage_days(projects, checkpoints, tz, days):
+    """Coverage per day, intersected by session id; returns the excluded ids.
+
+    A checkpoint only counts when the same session also has a transcript
+    modified that day, so a backfill cannot inflate the coverage. The
+    intersection is naturally at most 100%.
+    """
+    session_sets = defaultdict(set)
+    excluded = set()
+    if projects is not None and Path(projects).is_dir():
+        for path in Path(projects).rglob("*.jsonl"):
+            if "subagents" in path.parts:
+                continue
+            day = mtime_day(path, tz)
+            if not day:
+                continue
+            identity = session_identity(path)
+            if identity is None:
+                continue
+            session, cwd = identity
+            if excluded_session(cwd):
+                excluded.add(session)
+                continue
+            session_sets[day].add(session)
+    hook_sets = defaultdict(set)
+    if checkpoints is not None and Path(checkpoints).is_dir():
+        for path in Path(checkpoints).glob("*.json"):
+            day = mtime_day(path, tz)
+            if day:
+                hook_sets[day].add(path.stem)
+    for day, sessions in session_sets.items():
+        days[day]["sessions"] = len(sessions)
+        days[day]["hook_sessions"] = len(hook_sets[day] & sessions)
+    return excluded
+
+
+def coverage_cells(showing, data):
+    """`Sessões`, `Vistas` and `Cobertura` for one day (dashes without inputs)."""
+    if not showing:
+        return [DASH, DASH, DASH]
+    sessions = data["sessions"]
+    hooked = data["hook_sessions"]
+    coverage = f"{min(hooked / sessions, 1.0):.0%}" if sessions else DASH
+    return [sessions, hooked, coverage]
+
+
+def executable_of(command):
+    """The executable path of a hook command, quoted or not."""
+    text = command.strip()
+    if text.startswith('"'):
+        return text[1:].split('"', 1)[0]
+    return text.split(" ", 1)[0]
+
+
+def hooks_installed(settings):
+    """The Python twin of `xemnas-mcp install-hooks --check`, counts only."""
+    data = read_json(Path(settings)) if settings is not None else {}
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for event, subcommand in HOOKS:
+        groups = hooks.get(event)
+        commands = []
+        if isinstance(groups, list):
+            for group in groups:
+                if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                    commands.extend(
+                        entry.get("command")
+                        for entry in group["hooks"]
+                        if isinstance(entry, dict)
+                    )
+        found = [command for command in commands
+                 if isinstance(command, str) and "xemnas-mcp" in command
+                 and f"hook {subcommand}" in command]
+        if not found or not Path(executable_of(found[0])).is_file():
+            return False
+    return True
+
+
+def last_apps_commit(repo):
+    """Unix seconds of the last commit touching `apps/`, or None."""
+    if repo is None:
+        return None
+    try:
+        output = subprocess.check_output(
+            ["git", "-C", str(repo), "log", "-1", "--format=%ct", "--", "apps"],
+            text=True, stderr=subprocess.DEVNULL)
+        return int(output.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def stale_binaries(install_dir, repo):
+    """Whether an installed binary is over 7 days older than the last apps/ commit."""
+    if install_dir is None:
+        return False
+    stamp = last_apps_commit(repo)
+    if stamp is None:
+        return False
+    for name in ("xemnas.exe", "xemnas-mcp.exe"):
+        try:
+            modified = (Path(install_dir) / name).stat().st_mtime
+        except OSError:
+            continue
+        if stamp - modified > 7 * 86_400:
+            return True
+    return False
+
+
+def alarm_lines(days, settings, install_dir, repo):
+    """Alarm sentences (counts only); empty when everything is fine."""
+    found = []
+    if settings is not None and not hooks_installed(settings):
+        found.append("hooks do xemnas ausentes ou apontando para um executável inexistente")
+    if stale_binaries(install_dir, repo):
+        found.append("binários instalados há mais de 7 dias que o último commit de apps/")
+    low = [day for day, data in days.items()
+           if data["sessions"] and data["hook_sessions"] < data["sessions"] * 0.5]
+    if low:
+        found.append(f"{len(low)} dia(s) com cobertura abaixo de 50%")
+    return found
+
+
 def oldest_pending(files, tz):
     """Local date of the oldest pending capture: `observed_at`, else the file mtime."""
     dates = []
@@ -176,9 +372,8 @@ def oldest_pending(files, tz):
         stamp = read_json(path).get("observed_at")
         day = day_of(stamp, tz) if isinstance(stamp, str) else None
         if day is None:
-            try:
-                day = datetime.fromtimestamp(path.stat().st_mtime, tz).date().isoformat()
-            except OSError:
+            day = mtime_day(path, tz)
+            if day is None:
                 continue
         dates.append(day)
     return min(dates) if dates else None
@@ -202,10 +397,10 @@ def outbox_line(outbox, tz):
 
 
 def quarantine_text(outbox):
-    """` Aguardando registro: <pasta> (N), ...` from `unregistered/index.json`, or ''.
+    """` Aguardando registro: N capturas em M pasta(s).` from the index, or ''.
 
-    Only the last path component of each root and a count are written, never the
-    whole path; the app keeps the captures intact until the folder is registered."""
+    Counts only: the versioned diary must not carry folder names. The app keeps
+    the captures intact until the folder is registered."""
     index = read_json(Path(outbox, "unregistered", "index.json"))
     counts = defaultdict(int)
     for entry in index.values():
@@ -214,14 +409,18 @@ def quarantine_text(outbox):
             counts[root.replace(chr(92), "/").rstrip("/").rsplit("/", 1)[-1] or root] += 1
     if not counts:
         return ""
-    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    return " Aguardando registro: " + ", ".join(f"{name} ({n})" for name, n in ranked) + "."
+    return f" Aguardando registro: {sum(counts.values())} capturas em {len(counts)} pasta(s)."
 
 
-def render(db, tz, now, outbox=None):
+def render(db, tz, now, outbox=None, projects=None, checkpoints=None,
+           settings=None, install_dir=None, repo=None, events=None):
     days, lists = collect(db, tz)
     if outbox is not None:
         count_rejected(outbox, tz, days)
+    showing_coverage = projects is not None or checkpoints is not None
+    excluded_sessions = set()
+    if showing_coverage:
+        excluded_sessions = coverage_days(projects, checkpoints, tz, days)
     has_mcp = has_table(db, "agent_queries")
     # A day exists only when something happened in it.
     active = sorted(day for day, data in days.items() if any(data.values()))
@@ -232,13 +431,14 @@ def render(db, tz, now, outbox=None):
         data, series = days[day], lists[day]
         decided = data["accepted"] + data["dismissed"]
         noise = f"{data['dismissed'] / decided:.0%}" if decided else DASH
-        rows.append([
+        row = [
             day, data["captures"], data["created"], data["accepted"], data["dismissed"], noise,
             data["auto"], data["undone"], spread(series["latency"]), spread(series["review"]),
             data["injections"], data["tokens"], data["omitted"],
             data["mcp"] if has_mcp else DASH, data["mcp_answered"] if has_mcp else DASH,
             data["rejected"], data["lost"],
-        ])
+        ]
+        rows.append(row + coverage_cells(showing_coverage, data))
         for key, value in data.items():
             totals[key] += value
         all_latency += series["latency"]
@@ -253,6 +453,7 @@ def render(db, tz, now, outbox=None):
         totals["omitted"], totals["mcp"] if has_mcp else DASH,
         totals["mcp_answered"] if has_mcp else DASH, totals["rejected"], totals["lost"],
     ]
+    total_row += coverage_cells(showing_coverage, totals)
     lines = [START, "", "| " + " | ".join(HEADER) + " |", "|" + " --- |" * len(HEADER)]
     for row in rows + ([total_row] if rows else []):
         lines.append("| " + " | ".join(str(cell) for cell in row) + " |")
@@ -261,8 +462,228 @@ def render(db, tz, now, outbox=None):
     summary = outbox_line(outbox, tz) if outbox is not None else None
     if summary:
         lines += ["", summary]
+    since = iso_since(now)
+    if events is not None and Path(events).is_dir():
+        prompt, prompt_ms, stop = hook_totals(events, since[:10])
+        p95 = f"{percentile(prompt_ms, 0.95)} ms" if prompt_ms else DASH
+        lines += [
+            "",
+            "Hook prompt: injetou={}, vazio={}, app fechado={}, timeout={}, "
+            "erro={}; ms p95={}.".format(
+                prompt["injected"],
+                prompt["empty"],
+                prompt["app_closed"],
+                prompt["timeout"],
+                prompt["error"],
+                p95,
+            ),
+            "Hook stop: sent={}, queued={}, parked={}, refused={}, "
+            "input_error={}, checkpoint_error={}, failed={}.".format(
+                stop["sent"],
+                stop["queued"],
+                stop["parked"],
+                stop["refused"],
+                stop["input_error"],
+                stop["checkpoint_error"],
+                stop["failed"],
+            ),
+        ]
+    requests, omitted = request_totals(db, since)
+    if requests:
+        lines += [
+            "",
+            "Pedidos de contexto: injetados={}, sem correspondência={}, "
+            "já entregues={}, desligado={}, não registrado={}; omitidos: "
+            "orçamento={}, já entregues={}.".format(
+                requests["injected"],
+                requests["no_match"],
+                requests["all_delivered"],
+                requests["disabled"],
+                requests["unregistered"],
+                omitted[0],
+                omitted[1],
+            ),
+        ]
+    lookups = decision_lookups_after_injection(db, since)
+    if lookups and lookups[1]:
+        lines += ["", f"MCP: get_decision após injeção: {lookups[0]} de {lookups[1]}."]
+    if projects is not None and outbox is not None:
+        lines += [
+            "",
+            readiness_sentence(
+                readiness(db, now, outbox, days, events, excluded_sessions)
+            ),
+        ]
+    alarms = alarm_lines(days, settings, install_dir, repo)
+    if alarms:
+        lines += ["", "**Alarme:** " + "; ".join(alarms) + "."]
     lines += ["", f"Atualizado em {now.strftime('%Y-%m-%d %H:%M')} (hora local).", "", END]
     return "\n".join(lines)
+
+
+def iso_since(now, days=7):
+    """UTC cutoff `days` before `now`, in the RFC 3339 shape the tables store."""
+    return (now - timedelta(days=days)).astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def hook_totals(events, since_day):
+    """Prompt and stop counters from the event files of the last `days`."""
+    prompt = defaultdict(int)
+    prompt_ms = []
+    stop = defaultdict(int)
+    if events is None or not Path(events).is_dir():
+        return prompt, prompt_ms, stop
+    for path in sorted(Path(events).glob("*.jsonl")):
+        if path.stem < since_day:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            outcome = event.get("o")
+            if not isinstance(outcome, str):
+                continue
+            if event.get("h") == "prompt":
+                prompt[outcome] += 1
+                if isinstance(event.get("ms"), int):
+                    prompt_ms.append(event["ms"])
+            elif event.get("h") == "stop":
+                count = event.get("n")
+                stop[outcome] += count if isinstance(count, int) else 1
+    return prompt, prompt_ms, stop
+
+
+def request_totals(db, since):
+    """Context requests by outcome, with the two omission sums."""
+    totals = defaultdict(int)
+    omitted = [0, 0]
+    if not has_table(db, "context_requests"):
+        return totals, omitted
+    rows = db.execute(
+        "SELECT outcome, COUNT(*), COALESCE(SUM(omitted_budget), 0), "
+        "COALESCE(SUM(omitted_delivered), 0) FROM context_requests "
+        "WHERE created_at >= ? GROUP BY outcome",
+        (since,),
+    )
+    for outcome, count, budget, delivered in rows:
+        totals[outcome] = count
+        omitted[0] += budget
+        omitted[1] += delivered
+    return totals, omitted
+
+
+def decision_lookups_after_injection(db, since):
+    """`(after, total)` of answered decision lookups, or None without the column."""
+    if not has_table(db, "agent_queries"):
+        return None
+    columns = {row[1] for row in db.execute("PRAGMA table_info(agent_queries)")}
+    if "injected_before" not in columns:
+        return None
+    total = db.execute(
+        "SELECT COUNT(*) FROM agent_queries WHERE tool = 'decision' "
+        "AND outcome = 'answered' AND created_at >= ? AND injected_before IS NOT NULL",
+        (since,),
+    ).fetchone()[0]
+    after = db.execute(
+        "SELECT COUNT(*) FROM agent_queries WHERE tool = 'decision' "
+        "AND outcome = 'answered' AND created_at >= ? AND injected_before = 1",
+        (since,),
+    ).fetchone()[0]
+    return after, total
+
+
+def refused_in_window(outbox, since):
+    """Intact envelopes the app refused inside the window (count only)."""
+    if outbox is None:
+        return 0
+    stamp = parse(since)
+    cutoff = stamp.timestamp() if stamp else 0
+    count = 0
+    for path in outbox_files(outbox, "refused"):
+        if path.name.endswith(".diag.json"):
+            continue
+        try:
+            if path.stat().st_mtime >= cutoff:
+                count += 1
+        except OSError:
+            continue
+    return count
+
+
+def readiness(db, now, outbox, days, events, excluded_sessions=None):
+    """The 7-day readiness numbers of the core track (counts only)."""
+    since = iso_since(now)
+    since_day = since[:10]
+    accepted = db.execute(
+        "SELECT COUNT(*) FROM capture_receipts WHERE received_at >= ?", (since,)
+    ).fetchone()[0]
+    rejected = defaultdict(int)
+    if outbox is not None:
+        for path in outbox_files(outbox, "rejected"):
+            body = read_json(path)
+            stamp = body.get("rejected_at")
+            if isinstance(stamp, str) and stamp >= since:
+                code = body.get("code")
+                rejected[code if isinstance(code, str) else "desconhecido"] += 1
+    refused = refused_in_window(outbox, since)
+    _, _, stop = hook_totals(events, since_day)
+    failed = stop.get("failed", 0)
+    lost = sum(count for code, count in rejected.items() if code != "project_not_registered")
+    denominator = accepted + lost + refused + failed
+    recent = [data for day, data in days.items() if day >= since_day]
+    sessions = sum(data["sessions"] for data in recent)
+    hooked = sum(data["hook_sessions"] for data in recent)
+    injected = 0
+    if has_table(db, "context_injections"):
+        columns = {row[1] for row in db.execute("PRAGMA table_info(context_injections)")}
+        if "session_id" in columns:
+            excluded = excluded_sessions or set()
+            sessions_with_injection = {
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT session_id FROM context_injections "
+                    "WHERE created_at >= ?",
+                    (since,),
+                )
+            }
+            injected = len(sessions_with_injection - excluded)
+    return {
+        "acceptance": accepted / denominator if denominator else None,
+        "losses": lost + failed,
+        "coverage": min(hooked / sessions, 1.0) if sessions else None,
+        "injection": injected / hooked if hooked else None,
+    }
+
+
+def readiness_sentence(values):
+    """One line: the numbers against the targets, counts only."""
+    def percent(value):
+        return f"{value:.0%}" if value is not None else DASH
+
+    return (
+        "**Critério de pronto (últimos 7 dias):** "
+        f"aceitação {percent(values['acceptance'])} (meta ≥95%); "
+        f"perdas {values['losses']} (meta 0); "
+        f"cobertura de sessões {percent(values['coverage'])} (meta ≥95%); "
+        f"injeção em {percent(values['injection'])} das sessões vistas (meta ≥80%)."
+    )
+
+
+def settings_path(home):
+    """Claude Code settings: `CLAUDE_CONFIG_DIR`, else `~/.claude/settings.json`."""
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    if config:
+        return Path(config) / "settings.json"
+    return Path(home) / ".claude" / "settings.json"
 
 
 def open_readonly(path):
@@ -289,6 +710,11 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--doc", type=Path, default=DEFAULT_DOC)
     parser.add_argument("--outbox", type=Path, default=None)
+    parser.add_argument("--claude-projects", type=Path, default=None)
+    parser.add_argument("--checkpoints", type=Path, default=None)
+    parser.add_argument("--settings", type=Path, default=None)
+    parser.add_argument("--install-dir", type=Path, default=None)
+    parser.add_argument("--repo", type=Path, default=None)
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -305,11 +731,20 @@ def main(argv=None):
             return 2
 
     outbox = args.outbox or db_path.parent.parent / "outbox"
+    home = Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
+    data_dir = db_path.parent.parent
+    projects = args.claude_projects or home / ".claude" / "projects"
+    checkpoints = args.checkpoints or data_dir / "adapter" / "claude-code"
+    events = data_dir / "adapter" / "claude-code" / "events"
+    settings = args.settings or settings_path(home)
+    install_dir = args.install_dir or home / ".xemnas" / "bin"
+    repo = args.repo or Path(__file__).resolve().parent.parent
     now = datetime.now().astimezone()
     try:
         db = open_readonly(db_path)
         try:
-            block = render(db, now.tzinfo, now, outbox)
+            block = render(db, now.tzinfo, now, outbox, projects, checkpoints,
+                           settings, install_dir, repo, events)
         finally:
             db.close()
     except sqlite3.Error as error:

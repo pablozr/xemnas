@@ -8,6 +8,7 @@ use std::time::Duration;
 use application::CaptureEnvelope;
 use sha2::{Digest, Sha256};
 
+use super::envelope::now_rfc3339;
 use crate::backend::endpoint;
 
 /// Timeout of one `POST /v1/captures`.
@@ -22,7 +23,8 @@ pub enum Outcome {
     Queued,
     /// The app refused it (4xx): retrying the same envelope cannot help. A 403
     /// (folder not registered) is also parked in `outbox/pending`, where the next
-    /// drain moves it to the quarantine until the folder is registered.
+    /// drain moves it to the quarantine until the folder is registered. Any
+    /// other status is kept intact in `outbox/refused` with its diagnostic.
     Rejected(u16),
     /// Neither the app nor the outbox took it.
     Failed,
@@ -35,6 +37,7 @@ pub struct Sender {
     endpoint: Option<(u16, String)>,
     client: Option<reqwest::blocking::Client>,
     pending_dir: PathBuf,
+    refused_dir: PathBuf,
 }
 
 impl Sender {
@@ -52,13 +55,21 @@ impl Sender {
             endpoint,
             client,
             pending_dir: outbox_dir.join("pending"),
+            refused_dir: outbox_dir.join("refused"),
         }
     }
 
     /// Parks `envelope` in `outbox/pending` without a request, for a folder the
     /// app already refused in this run.
     pub fn park(&self, envelope: &CaptureEnvelope) -> std::io::Result<()> {
-        write_pending(&self.pending_dir, envelope)
+        write_envelope(&self.pending_dir, envelope)
+    }
+
+    /// Keeps an envelope the app refused with a 4xx other than 403 intact in
+    /// `outbox/refused`, with a small `.diag.json` beside it. Nothing is lost:
+    /// the folder is never drained, only counted.
+    pub fn refuse(&self, envelope: &CaptureEnvelope, status: u16) -> std::io::Result<()> {
+        write_refused(&self.refused_dir, envelope, status)
     }
 
     /// Delivers `envelope`: 2xx advances, 4xx stops, anything else is queued.
@@ -84,30 +95,56 @@ impl Sender {
                 _ => self.endpoint = None,
             }
         }
-        match write_pending(&self.pending_dir, envelope) {
+        match write_envelope(&self.pending_dir, envelope) {
             Ok(()) => Outcome::Queued,
             Err(_) => Outcome::Failed,
         }
     }
 }
 
-/// Writes `pending/<sha256hex(idempotency_key)>.json` through a temporary file
+/// Writes `<dir>/<sha256hex(idempotency_key)>.json` through a temporary file
 /// and a rename, so the app never sees a partial file and the same key
 /// overwrites the same file.
-fn write_pending(pending_dir: &Path, envelope: &CaptureEnvelope) -> std::io::Result<()> {
-    std::fs::create_dir_all(pending_dir)?;
-    let name: String = Sha256::digest(envelope.idempotency_key.as_bytes())
+pub(crate) fn write_envelope(directory: &Path, envelope: &CaptureEnvelope) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    write_atomically(
+        directory,
+        &format!("{}.json", envelope_name(envelope)),
+        &envelope_bytes(envelope)?,
+    )
+}
+
+/// Keeps the envelope and a `{status, at}` diagnostic, both named by its hash.
+fn write_refused(directory: &Path, envelope: &CaptureEnvelope, status: u16) -> std::io::Result<()> {
+    write_envelope(directory, envelope)?;
+    let diagnostic = serde_json::json!({ "status": status, "at": now_rfc3339() });
+    let bytes = serde_json::to_vec(&diagnostic).map_err(std::io::Error::other)?;
+    write_atomically(
+        directory,
+        &format!("{}.diag.json", envelope_name(envelope)),
+        &bytes,
+    )
+}
+
+/// `sha256(idempotency_key)` as lowercase hex.
+pub(crate) fn envelope_name(envelope: &CaptureEnvelope) -> String {
+    Sha256::digest(envelope.idempotency_key.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let temporary = pending_dir.join(format!("{name}.json.{}.tmp", std::process::id()));
-    let result = serde_json::to_vec(envelope)
-        .map_err(std::io::Error::other)
-        .and_then(|mut bytes| {
-            bytes.push(b'\n');
-            std::fs::write(&temporary, bytes)
-        })
-        .and_then(|()| std::fs::rename(&temporary, pending_dir.join(format!("{name}.json"))));
+        .collect()
+}
+
+/// The envelope as JSON plus the trailing newline the app expects.
+fn envelope_bytes(envelope: &CaptureEnvelope) -> std::io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(envelope).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn write_atomically(directory: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = directory.join(format!("{name}.{}.tmp", std::process::id()));
+    let result = std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, directory.join(name)));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

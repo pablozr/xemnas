@@ -46,6 +46,12 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # UI thread (`ui::wallpaper`). Same version GPUI already pulls in.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 
+# The second launch asks the resident instance to show its window (B2/B3).
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+
 [dev-dependencies]
 # Read-only report queries of the ignored end-to-end run (tests/e2e_pipeline.rs).
 rusqlite = { version = "0.41", features = ["bundled"] }
+# The envelope fingerprint for the `--register-project` test (ARCH-001 keeps
+# the capture contract out of this crate).
+sha2 = "0.10"

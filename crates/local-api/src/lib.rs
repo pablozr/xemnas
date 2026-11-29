@@ -13,7 +13,8 @@ pub use discovery::{
 };
 pub use server::{
     bind_loopback, router, router_with_services, serve, ApiConfig, ApiServer, ApiServerConfig,
-    ApiServerError, OptionalServices, RunningApi, DEFAULT_MAX_BODY_BYTES, DEFAULT_REQUEST_TIMEOUT,
+    ApiServerError, OptionalServices, RegisterProject, RunningApi, ShowWindow,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_REQUEST_TIMEOUT,
 };
 
 /// Returns a stable identifier for this crate, used by wiring smoke tests.

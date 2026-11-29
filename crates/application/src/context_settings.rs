@@ -64,7 +64,8 @@ impl ProjectContextSettings {
     fn default_for(project_id: &str) -> Self {
         Self {
             project_id: project_id.to_string(),
-            mode: ContextMode::Off,
+            // New and never-configured projects inject by default.
+            mode: ContextMode::Inject,
             budget_tokens: None,
             updated_at: None,
         }
@@ -95,7 +96,7 @@ impl<S: ContextSettingsStore + ProjectRepository> ContextSettings<S> {
         Self { store }
     }
 
-    /// Current settings; `off` when never saved.
+    /// Current settings; `inject` when never saved.
     ///
     /// # Errors
     ///

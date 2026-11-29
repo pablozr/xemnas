@@ -832,6 +832,75 @@ fn slow_use_case_times_out_with_gateway_timeout() {
 }
 
 #[test]
+fn the_resident_show_route_calls_the_service_and_requires_the_token() {
+    let root = temporary_directory("app-show");
+    let store = SqliteStore::open(root.join("app.db")).expect("open store");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let api: Arc<dyn CaptureApi> = Arc::new(CaptureIngest::new(store.clone()));
+    let mut config = ApiServerConfig::new(api, root.clone());
+    let counter = calls.clone();
+    config.services.show = Some(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let server = ApiServer::start(config).expect("start local api");
+
+    let (status, body) = post(
+        &server,
+        "/v1/app/show",
+        Some(server.token()),
+        None,
+        None,
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).expect("json")["shown"],
+        json!(true)
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let (status, _) = post(&server, "/v1/app/show", None, None, None, b"");
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn the_register_route_delegates_and_requires_the_token() {
+    let root = temporary_directory("app-register");
+    let store = SqliteStore::open(root.join("app.db")).expect("open store");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorder = calls.clone();
+    let api: Arc<dyn CaptureApi> = Arc::new(CaptureIngest::new(store.clone()));
+    let mut config = ApiServerConfig::new(api, root.clone());
+    config.services.register_project = Some(Arc::new(move |directory: &str| {
+        recorder.lock().expect("lock").push(directory.to_string());
+        Ok(format!("registered {directory}"))
+    }));
+    let server = ApiServer::start(config).expect("start local api");
+    let body = json!({ "directory": "C:/work/proj" }).to_string();
+
+    let (status, raw) = post(
+        &server,
+        "/v1/projects",
+        Some(server.token()),
+        None,
+        None,
+        body.as_bytes(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).expect("json")["message"],
+        json!("registered C:/work/proj")
+    );
+    assert_eq!(
+        calls.lock().expect("lock").as_slice(),
+        ["C:/work/proj".to_string()]
+    );
+
+    let (status, _) = post(&server, "/v1/projects", None, None, None, body.as_bytes());
+    assert_eq!(status, 401);
+}
+
+#[test]
 fn health_capabilities_and_receipt_lookup_shapes() {
     let root = temporary_directory("shapes");
     let store = SqliteStore::open(root.join("app.db")).expect("open store");
@@ -1469,6 +1538,8 @@ fn context_endpoint_follows_the_project_mode() {
     let location = register_project(&store, &root);
     seed_convention(&store, &location);
     let server = start_with_context(&store, root.clone());
+    // Unconfigured projects inject; this test exercises each explicit mode.
+    set_context_mode(&store, &location, ContextMode::Off);
 
     let (status, raw) = get(&server, "/v1/capabilities", Some(server.token()), None);
     assert_eq!(status, 200);

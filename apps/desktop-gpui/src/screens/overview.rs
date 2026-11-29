@@ -7,6 +7,7 @@
 //! decisions arrived since.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use application::overview::{
@@ -24,9 +25,11 @@ use crate::i18n::overview as t;
 use crate::ui::controls::{action_button, ButtonKind};
 use crate::ui::icons::{icon, IconName};
 use crate::ui::patterns::{
-    empty_panel, error_banner, reading_page, section_label, skeleton_list, toast,
-    word_wrapped_with, TOAST_DURATION,
+    empty_panel, error_banner, scene_page, section_label, skeleton_list, toast, word_wrapped_with,
+    TOAST_DURATION,
 };
+use crate::ui::scene::sky::{Sky, SkyPart};
+use crate::ui::scene::{scene_canvas, scene_time};
 use crate::ui::theme::{text_style, Theme};
 use crate::ui::tokens::{RadiusScale, SpacingScale, TypeScale};
 use crate::ui::tooltip::tooltip;
@@ -540,7 +543,9 @@ impl Render for OverviewScreen {
                 .into_any_element()
         } else if let Some(view) = self.view.clone() {
             let column = self.render_summary(&theme, &view, cx);
-            reading_page("overview-page", column).into_any_element()
+            let scene =
+                scene_canvas(Rc::new(sky(&view)), scene_time(cx.entity_id(), cx)).size_full();
+            scene_page("overview-page", column, scene).into_any_element()
         } else {
             let generate = self.generate_button(&theme, ButtonKind::Primary, cx);
             div()
@@ -664,6 +669,36 @@ fn product(error: OverviewError) -> String {
         .unwrap_or_default()
 }
 
+/// The sky of the overview: the first parts of its architecture, the
+/// interactions between them and the decisions it does not include yet.
+fn sky(view: &OverviewView) -> Sky {
+    let architecture = &view.overview.architecture;
+    let parts = architecture
+        .containers
+        .iter()
+        .map(|container| SkyPart {
+            name: container.name.clone(),
+            decisions: container.decisions,
+            label: format!(
+                "{} · {}",
+                container.name,
+                t::decisions_count(container.decisions)
+            ),
+        })
+        .collect();
+    let position = |id: &str| {
+        architecture
+            .containers
+            .iter()
+            .position(|container| container.entity_id == id)
+    };
+    let flows = architecture
+        .interactions
+        .iter()
+        .filter_map(|interaction| Some((position(&interaction.from)?, position(&interaction.to)?)))
+        .collect();
+    Sky::new(parts, flows, view.new_decisions)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

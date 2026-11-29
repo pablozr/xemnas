@@ -1281,32 +1281,43 @@ impl<S: InboxStore + ReviewExceptionStore + Send + 'static> InboxScreen<S> {
                 })
         });
         div()
+            .id("review-empty")
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(SpacingScale::S4))
+            // Centred while it fits, scrolled from the top when it does not,
+            // so the title is never pushed under the surface's edge.
+            .overflow_y_scroll()
             .child(
-                text_style(div(), BIG_VALUE)
-                    .font_family(Theme::font_display())
-                    .text_color(colors.text_primary())
-                    .child(if parts.decided {
-                        tt::zero_title()
-                    } else {
-                        tt::empty_title_sentence()
-                    }),
+                div()
+                    .min_h(gpui::relative(1.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(SpacingScale::S4))
+                    // The queue drawer opens over the left of the surface:
+                    // the empty column centres in the room it leaves.
+                    .when(self.queue_open, |column| column.pl(px(QUEUE_WIDTH)))
+                    .child(
+                        text_style(div(), BIG_VALUE)
+                            .font_family(Theme::font_display())
+                            .text_color(colors.text_primary())
+                            .child(if parts.decided {
+                                tt::zero_title()
+                            } else {
+                                tt::empty_title_sentence()
+                            }),
+                    )
+                    .when(parts.decided, |column| {
+                        column.child(
+                            text_style(div(), TypeScale::BODY)
+                                .text_color(colors.text_secondary())
+                                .child(tt::zero_summary(ai + you, ai, you)),
+                        )
+                    })
+                    .children(capture)
+                    .children(shortcuts)
+                    .children(self.activity_line(theme, cx)),
             )
-            .when(parts.decided, |column| {
-                column.child(
-                    text_style(div(), TypeScale::BODY)
-                        .text_color(colors.text_secondary())
-                        .child(tt::zero_summary(ai + you, ai, you)),
-                )
-            })
-            .children(capture)
-            .children(shortcuts)
-            .children(self.activity_line(theme, cx))
             .into_any_element()
     }
 

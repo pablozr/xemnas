@@ -233,6 +233,14 @@ fn context_surface_visible(destination: Destination, settings_open: bool) -> boo
     destination == Destination::Context && !settings_open
 }
 
+/// A picker row's `⋯` asks for that project's properties: the popover turns
+/// from the picker into the properties panel (where its purge lives).
+fn project_properties_requested(panel: &mut Popup<ProjectPopover>) {
+    if let Some(popover) = panel.open_mut() {
+        *popover = ProjectPopover::Properties;
+    }
+}
+
 /// The open palette: its query field and highlighted row.
 struct Palette {
     field: Entity<SearchField>,
@@ -453,9 +461,7 @@ impl<
         });
         let properties_subscription = screen.as_ref().map(|screen| {
             cx.subscribe(screen, |shell, _, _: &ProjectPropertiesRequested, cx| {
-                if let Some(popover) = shell.project_panel.open_mut() {
-                    *popover = ProjectPopover::Properties;
-                }
+                project_properties_requested(&mut shell.project_panel);
                 cx.notify();
             })
         });
@@ -3021,6 +3027,17 @@ mod navigation_lifecycle_tests {
         assert!(!context_surface_visible(Destination::Context, true));
         assert!(!context_surface_visible(Destination::Decisions, false));
         assert!(!context_surface_visible(Destination::Map, false));
+    }
+
+    #[test]
+    fn a_picker_row_more_turns_the_popover_into_properties() {
+        let mut panel = Popup::default();
+        panel.open(ProjectPopover::Picker);
+        project_properties_requested(&mut panel);
+        assert!(matches!(panel.as_open(), Some(ProjectPopover::Properties)));
+        let mut closed: Popup<ProjectPopover> = Popup::default();
+        project_properties_requested(&mut closed);
+        assert!(closed.get().is_none(), "a closed popover stays closed");
     }
 
     #[test]

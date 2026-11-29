@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use application::context::ContextError;
 use application::injection::{
-    DeliveredItem, InjectionHistory, InjectionMode, InjectionRecord, InjectionStore, ItemKind,
+    ContextRequestRecord, DeliveredItem, InjectionHistory, InjectionMode, InjectionRecord,
+    InjectionStore, ItemKind,
 };
 use rusqlite::params;
 
@@ -87,6 +88,40 @@ impl InjectionStore for SqliteStore {
                 .map_err(storage_error)?;
         }
         transaction.commit().map_err(storage_error)
+    }
+
+    fn record_context_request(&self, record: &ContextRequestRecord) -> Result<(), ContextError> {
+        let connection = self.lock();
+        connection
+            .execute(
+                "INSERT INTO context_requests \
+                 (created_at, project_id, outcome, considered, omitted_budget, \
+                  omitted_delivered, tokens, ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    record.created_at,
+                    record.project_id,
+                    record.outcome.as_str(),
+                    record.considered as i64,
+                    record.omitted_budget as i64,
+                    record.omitted_delivered as i64,
+                    record.tokens as i64,
+                    record.ms as i64,
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    fn prune_context_requests(&self, days: i64) -> Result<usize, ContextError> {
+        let connection = self.lock();
+        connection
+            .execute(
+                "DELETE FROM context_requests \
+                 WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)",
+                params![format!("-{days} days")],
+            )
+            .map_err(storage_error)
     }
 }
 

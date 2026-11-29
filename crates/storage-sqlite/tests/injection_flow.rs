@@ -155,10 +155,24 @@ fn task_notifications_get_no_context_and_record_nothing() {
 }
 
 #[test]
-fn off_by_default_computes_and_records_nothing() {
+fn a_project_without_settings_injects_by_default() {
+    let test = support::open("inject-default", &["p1"]);
+    let path = register_directory(&test);
+    seed(&test);
+    let outcome = ContextInjection::new(test.store.clone())
+        .prepare(request(&path, "s1", "cache da API"))
+        .expect("default");
+    assert_eq!(outcome.mode, ContextMode::Inject);
+    assert!(outcome.block.is_some(), "a new project injects by default");
+    assert_eq!(injections(&test), 1);
+}
+
+#[test]
+fn explicit_off_computes_and_records_nothing() {
     let test = support::open("inject-off", &["p1"]);
     let path = register_directory(&test);
     seed(&test);
+    set_mode(&test, ContextMode::Off, None);
     let outcome = ContextInjection::new(test.store.clone())
         .prepare(request(&path, "s1", "cache da API"))
         .expect("off");

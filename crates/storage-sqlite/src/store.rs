@@ -212,6 +212,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 52,
         sql: include_str!("migrations/0052_turn_triages.sql"),
     },
+    Migration {
+        version: 53,
+        sql: include_str!("migrations/0053_context_requests.sql"),
+    },
+    Migration {
+        version: 54,
+        sql: include_str!("migrations/0054_agent_queries_injected_before.sql"),
+    },
 ];
 
 /// Schema version this build migrates to: the last embedded migration.
@@ -282,6 +290,20 @@ impl SqliteStore {
         self.connection
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Backdates one decision's confirmation, for the demo data only: the
+    /// review flow always confirms at the current instant, and the demo
+    /// needs the index to read as lived-in (`spec-lote2.md` §5).
+    pub fn backdate_decision(&self, decision_id: &str, confirmed_at: &str) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "UPDATE engineering_decisions SET confirmed_at = ?2, updated_at = ?2 \
+                 WHERE decision_id = ?1",
+                rusqlite::params![decision_id, confirmed_at],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 }
 
