@@ -90,7 +90,7 @@ fn profile_model() -> Option<String> {
 fn prompt_version() -> String {
     application::evals::prompt_version(&[
         ("TRIAGE_PROMPT", application::extract::TRIAGE_PROMPT),
-        ("SYSTEM_PROMPT", ai_provider::SYSTEM_PROMPT),
+        ("SYSTEM_PROMPT", application::extract::SYSTEM_PROMPT),
         ("CLAIM_PROMPT", application::claim_suggestions::CLAIM_PROMPT),
         ("REVIEW_PROMPT", application::auto_approval::REVIEW_PROMPT),
     ])

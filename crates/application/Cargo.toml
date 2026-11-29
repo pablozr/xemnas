@@ -15,8 +15,3 @@ sha2 = "0.10"
 toml = "0.8"
 url = "2"
 uuid = { version = "1", features = ["v7"] }
-
-[dev-dependencies]
-# The gate hashes the same four prompts the live rounds do, one of which lives
-# in the provider crate; tests may depend back on it without a build cycle.
-ai-provider = { version = "0.1.0", path = "../ai-provider" }
