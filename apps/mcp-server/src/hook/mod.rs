@@ -80,7 +80,14 @@ fn handle(subcommand: &str) {
                     events::record_stop(&paths.data_dir, "refused", report.refused);
                 }
                 Err(reason) => {
-                    events::record_stop(&paths.data_dir, "failed", 1);
+                    // Input problems are not loss; only a capture that could
+                    // not be stored (or an unsaved checkpoint) is operational.
+                    let outcome = match reason {
+                        "invalid input" | "transcript unreadable" => "input_error",
+                        "checkpoint not saved" => "checkpoint_error",
+                        _ => "failed",
+                    };
+                    events::record_stop(&paths.data_dir, outcome, 1);
                     eprintln!("xemnas hook: {subcommand} {reason}");
                 }
             }

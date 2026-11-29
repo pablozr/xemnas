@@ -677,7 +677,29 @@ fn each_hook_outcome_leaves_a_counter_line() {
         .iter()
         .filter(|line| line["h"] == "prompt")
         .all(|line| line["ms"].is_number()));
+    assert!(lines.iter().all(|line| {
+        line["at"]
+            .as_str()
+            .is_some_and(|at| at.len() == 9 && at.ends_with('Z'))
+    }));
 
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn a_malformed_stop_is_an_input_error_not_a_loss() {
+    let data_dir = temporary_directory("events-input");
+    let output = hook(&data_dir, "stop", &json!({}));
+    assert!(output.status.success());
+    let outcomes: Vec<String> = event_lines(&data_dir)
+        .iter()
+        .filter_map(|line| line["o"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        outcomes.contains(&"input_error".to_string()),
+        "outcomes: {outcomes:?}"
+    );
+    assert!(!outcomes.contains(&"failed".to_string()));
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 

@@ -21,27 +21,36 @@ pub fn directory(data_dir: &Path) -> PathBuf {
     data_dir.join("adapter").join("claude-code").join("events")
 }
 
-/// Records one `prompt` outcome with the elapsed milliseconds.
+/// Records one `prompt` outcome with the elapsed milliseconds and the UTC hour.
 pub fn record_prompt(data_dir: &Path, outcome: &str, ms: u128) {
     let line = format!(
-        "{{\"h\":\"prompt\",\"o\":\"{}\",\"ms\":{}}}",
+        "{{\"h\":\"prompt\",\"o\":\"{}\",\"ms\":{},\"at\":\"{}\"}}",
         sanitize_outcome(outcome),
-        ms
+        ms,
+        time_of_day()
     );
     append(data_dir, &line);
 }
 
-/// Records one `stop`/`session-end` outcome with its count, when non-zero.
+/// Records one `stop`/`session-end` outcome with its count and the UTC hour.
 pub fn record_stop(data_dir: &Path, outcome: &str, count: usize) {
     if count == 0 {
         return;
     }
     let line = format!(
-        "{{\"h\":\"stop\",\"o\":\"{}\",\"n\":{}}}",
+        "{{\"h\":\"stop\",\"o\":\"{}\",\"n\":{},\"at\":\"{}\"}}",
         sanitize_outcome(outcome),
-        count
+        count,
+        time_of_day()
     );
     append(data_dir, &line);
+}
+
+/// `HH:MM:SSZ` of the current UTC time; the day is the file name.
+fn time_of_day() -> String {
+    let now = now_rfc3339();
+    let clock = now.get(11..19).unwrap_or("00:00:00");
+    format!("{clock}Z")
 }
 
 /// Removes event files older than `retention`; failures are ignored.
