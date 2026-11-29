@@ -141,6 +141,27 @@ struct Purge {
     impact: Option<RemovalImpact>,
 }
 
+impl Purge {
+    /// Starts the confirmation for `id`; the impact is measured in the
+    /// background and filled in when it arrives.
+    fn start(id: String) -> Self {
+        Self { id, impact: None }
+    }
+}
+
+/// The project the properties panel shows: the row that asked through its
+/// `⋯`, else the current one.
+fn panel_summary<'a>(
+    properties_id: Option<&str>,
+    current: Option<&'a ProjectSummary>,
+    list: Option<&'a [ProjectSummary]>,
+) -> Option<&'a ProjectSummary> {
+    properties_id
+        .zip(list)
+        .and_then(|(id, list)| list.iter().find(|item| item.id().as_str() == id))
+        .or(current)
+}
+
 /// The Projects screen view.
 ///
 /// `R` is the repository port the composition root mounted; the screen is
@@ -489,10 +510,7 @@ impl<R: ProjectRepository + Send + 'static> ProjectsScreen<R> {
         }
         self.pending_removal = None;
         self.inline_error = None;
-        self.purge = Some(Purge {
-            id: id.clone(),
-            impact: None,
-        });
+        self.purge = Some(Purge::start(id.clone()));
         self.purge_name.update(cx, |field, cx| {
             field.set_context(t::project_name_context(), cx)
         });
@@ -734,6 +752,13 @@ impl<R: ProjectRepository + Send + 'static> ProjectsScreen<R> {
         self.picker_return = None;
     }
 
+    /// A picker row's `⋯`: the properties panel shows that row's project (and
+    /// its purge), not the current one.
+    fn show_row_properties(&mut self, id: &str) {
+        self.properties_id = Some(id.to_owned());
+        self.picker_return = None;
+    }
+
     /// Readies the picker: an empty filter, the highlight on the current
     /// project, and the filter field focused. `return_to` gets focus back
     /// when the picker picks or closes.
@@ -816,8 +841,7 @@ impl<R: ProjectRepository + Send + 'static> ProjectsScreen<R> {
                     )
                     .tooltip(tooltip(t::properties(), None))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.properties_id = Some(more_id.clone());
-                        this.picker_return = None;
+                        this.show_row_properties(&more_id);
                         window.focus(&this.remove_focus, cx);
                         cx.emit(ProjectPropertiesRequested);
                         cx.stop_propagation();
@@ -909,13 +933,12 @@ impl<R: ProjectRepository + Send + 'static> ProjectsScreen<R> {
     /// panel under the breadcrumb. The panel frame belongs to the shell.
     pub fn render_project_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = Theme::current(cx);
-        let summary = match (&self.properties_id, &self.list) {
-            (Some(id), ListState::Ready(list)) => list
-                .iter()
-                .find(|item| item.id().as_str() == id)
-                .cloned()
-                .or_else(|| self.selected_project()),
-            _ => self.selected_project(),
+        let summary = {
+            let list = match &self.list {
+                ListState::Ready(list) => Some(list.as_slice()),
+                _ => None,
+            };
+            panel_summary(self.properties_id.as_deref(), self.current(), list).cloned()
         }?;
         let id = summary.id().as_str().to_string();
         let pending = self.pending_removal.as_deref() == Some(id.as_str());
@@ -1316,9 +1339,37 @@ fn storage_failure(context: StorageContext, error: &ProjectError) -> StorageFail
 #[cfg(test)]
 mod tests {
     use application::projects::{ProjectError, ProjectRecord, ProjectRepository};
+    use domain::projects::{ProjectId, ProjectLocation, ProjectSummary};
     use std::cell::RefCell;
 
-    use super::{inline_message, storage_failure, StorageContext};
+    use super::{inline_message, panel_summary, storage_failure, Purge, StorageContext};
+
+    fn summary(id: &str, name: &str) -> ProjectSummary {
+        let location = ProjectLocation::new(std::path::PathBuf::from(format!("C:/work/{name}")));
+        ProjectSummary::new(
+            ProjectId::new(id),
+            name.to_owned(),
+            location,
+            "2026-01-01T00:00:00Z".to_owned(),
+        )
+    }
+
+    #[test]
+    fn a_picker_row_more_opens_that_projects_properties_and_purge() {
+        let list = [summary("a", "alpha"), summary("b", "beta")];
+        let current = &list[0];
+        // The `⋯` of the "beta" row: the panel shows beta, not the current
+        // project, and the purge it starts targets beta.
+        let panel = panel_summary(Some("b"), Some(current), Some(&list)).expect("a project");
+        assert_eq!(panel.id().as_str(), "b");
+        assert_eq!(Purge::start(panel.id().as_str().to_owned()).id, "b");
+        // The crumb's own action (no row id) keeps the current project.
+        let current_panel = panel_summary(None, Some(current), Some(&list)).expect("a project");
+        assert_eq!(current_panel.id().as_str(), "a");
+        // A row that left the list falls back to the current project.
+        let gone = panel_summary(Some("gone"), Some(current), Some(&list)).expect("a project");
+        assert_eq!(gone.id().as_str(), "a");
+    }
 
     struct FakeRepository {
         records: RefCell<Vec<ProjectRecord>>,

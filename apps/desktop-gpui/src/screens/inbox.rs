@@ -250,6 +250,8 @@ const STREAK_LEN: usize = 8;
 const STREAK_GAP: std::time::Duration = std::time::Duration::from_secs(4);
 /// Lines of the ledger shown when it is open.
 const LEDGER_SHOWN: usize = 8;
+/// Width of the queue drawer that opens over the review surface.
+pub(super) const QUEUE_WIDTH: f32 = 320.0;
 
 /// Asks the shell to open Settings on Diagnostics, where the captures list lives.
 pub struct OpenDiagnostics;
@@ -2152,7 +2154,7 @@ impl<S: InboxStore + ReviewExceptionStore + Send + 'static> InboxScreen<S> {
     ) -> Div {
         let theme = *theme;
         div()
-            .w(px(320.0))
+            .w(px(QUEUE_WIDTH))
             .flex_none()
             .h_full()
             .flex()

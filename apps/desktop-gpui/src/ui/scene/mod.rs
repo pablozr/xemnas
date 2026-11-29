@@ -11,7 +11,9 @@
 //! cell outside the grid or inside a fade band is dropped, and the fade never
 //! touches an object's cell.
 
+pub mod garden;
 pub mod river;
+pub mod sky;
 
 use std::rc::Rc;
 
@@ -538,7 +540,7 @@ pub fn frame(layer: &dyn SceneLayer, t: f64, cols: usize, rows: usize) -> Option
     let labels = layer
         .labels(cols, rows)
         .into_iter()
-        .filter_map(|label| place(&label, &cells, &bands))
+        .filter_map(|label| place(&label, &mut cells, &bands))
         .collect();
     Some(Frame {
         cols,
@@ -554,8 +556,9 @@ fn label_span(chars: usize) -> i64 {
 }
 
 /// The first text of `label` that fits whole with a cell to spare around it,
-/// out of the bands and off any strong tile.
-fn place(label: &SceneLabel, cells: &[Cell], bands: &Bands) -> Option<PlacedLabel> {
+/// out of the bands and off any strong tile. The glyphs it covers are cleared,
+/// so no star shines next to the text (`spec-lote2.md` §3.4).
+fn place(label: &SceneLabel, cells: &mut [Cell], bands: &Bands) -> Option<PlacedLabel> {
     let (x, y) = label.at;
     let text = label.texts.iter().find(|text| {
         let span = label_span(text.chars().count());
@@ -568,6 +571,19 @@ fn place(label: &SceneLabel, cells: &[Cell], bands: &Bands) -> Option<PlacedLabe
             })
         })
     })?;
+    let span = label_span(text.chars().count());
+    for cy in y - 1..=y + 1 {
+        for cx in x - 1..=x + span {
+            if let Some(cell) = cells.get_mut(cy as usize * bands.cols + cx as usize) {
+                // Objects are atomic: only the ambient's glyphs are cleared.
+                if cell.owner == Owner::Ambient {
+                    cell.ch = ' ';
+                    cell.alpha = 0.0;
+                    cell.bold = false;
+                }
+            }
+        }
+    }
     Some(PlacedLabel {
         at: (x as usize, y as usize),
         text: text.clone(),
@@ -842,6 +858,8 @@ pub(crate) mod tests {
                     Cell::glyph('~', MUTED, 1.0, Owner::Ambient),
                 );
             }
+            // A star under the label: the label must clear it.
+            buf.set(5, 4, Cell::glyph('*', MUTED, 0.9, Owner::Ambient));
             // A box that slides across the grid and off it.
             let x = (t * 3.0) as i64 % (buf.cols() as i64 + 6) - 3;
             for dx in 0..3 {
@@ -880,6 +898,19 @@ pub(crate) mod tests {
         assert!(bottom(0) < 0.1 && bottom(19) < 0.1);
         assert!((bottom(10) - 1.0).abs() < 1e-6);
         assert!(bottom(1) < bottom(2) && bottom(2) < bottom(3));
+    }
+
+    #[test]
+    fn a_label_clears_the_glyphs_it_covers() {
+        let done = frame(&Probe, 100.0, 40, 12).expect("drawn");
+        assert_eq!(
+            done.labels.first().map(|label| label.text.as_str()),
+            Some("a long label here")
+        );
+        assert!(
+            !done.cells[4 * 40 + 5].glyph_visible(),
+            "the star under the label is cleared"
+        );
     }
 
     #[test]

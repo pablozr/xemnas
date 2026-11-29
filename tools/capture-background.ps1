@@ -49,6 +49,7 @@ public static class XemnasBg {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, ref XemnasBgRect r);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr r, IntPtr rgn, uint flags);
 }
 '@
 
@@ -71,27 +72,64 @@ try {
         Start-Sleep -Milliseconds 50
     }
     if ($proc.MainWindowHandle -eq [IntPtr]::Zero) { throw "no window appeared" }
-    if ($Size -ne '') {
-        # The capture is exactly WxH pixels, whatever the display scale.
-        # SWP_NOZORDER | SWP_NOACTIVATE: resize offscreen without focus or input.
-        $width, $height = $Size.Split('x') | ForEach-Object { [int]$_ }
-        if (-not [XemnasBg]::SetWindowPos($proc.MainWindowHandle, [IntPtr]::Zero, -12000, 0, $width, $height, 0x14)) {
-            throw "background resize to $Size failed"
+    # The window can accept the resize before the app repaints at the new
+    # size: PrintWindow then copies the old, larger layout clipped to the
+    # window, and the title-bar buttons and the status bar fall outside the
+    # bitmap. Force the repaint and refuse a frame that is missing them.
+    function Test-Capture([System.Drawing.Bitmap]$bmp, [int]$w, [int]$h) {
+        $close = 0
+        for ($py = 8; $py -lt [Math]::Min(34, $h); $py += 2) {
+            for ($px = [Math]::Max(0, $w - 70); $px -lt $w - 10; $px += 2) {
+                $c = $bmp.GetPixel($px, $py)
+                $v = [Math]::Max($c.R, [Math]::Max($c.G, $c.B))
+                if ($v -gt $close) { $close = $v }
+            }
         }
+        $bar = 0
+        for ($py = [Math]::Max(0, $h - 24); $py -lt $h - 4; $py += 2) {
+            for ($px = 0; $px -lt $w; $px += 8) {
+                $c = $bmp.GetPixel($px, $py)
+                $v = [Math]::Max($c.R, [Math]::Max($c.G, $c.B))
+                if ($v -gt $bar) { $bar = $v }
+            }
+        }
+        return ($close -ge 120 -and $bar -ge 120)
     }
-    Start-Sleep -Milliseconds $SettleMs
 
-    $rect = New-Object XemnasBgRect
-    [void][XemnasBg]::GetWindowRect($proc.MainWindowHandle, [ref]$rect)
-    $width = $rect.Right - $rect.Left
-    $height = $rect.Bottom - $rect.Top
-    $bmp = New-Object System.Drawing.Bitmap($width, $height)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $hdc = $g.GetHdc()
-    $ok = [XemnasBg]::PrintWindow($proc.MainWindowHandle, $hdc, 2)
-    $g.ReleaseHdc($hdc)
-    $g.Dispose()
-    if (-not $ok) { throw "PrintWindow failed" }
+    $bmp = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        if ($Size -ne '') {
+            # The capture is exactly WxH pixels, whatever the display scale.
+            # SWP_NOZORDER | SWP_NOACTIVATE: resize offscreen without focus or input.
+            $width, $height = $Size.Split('x') | ForEach-Object { [int]$_ }
+            if (-not [XemnasBg]::SetWindowPos($proc.MainWindowHandle, [IntPtr]::Zero, -12000, 0, $width, $height, 0x14)) {
+                throw "background resize to $Size failed"
+            }
+        }
+        # RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN: repaint now.
+        [void][XemnasBg]::RedrawWindow($proc.MainWindowHandle, [IntPtr]::Zero, [IntPtr]::Zero, 0x181)
+        Start-Sleep -Milliseconds $SettleMs
+
+        $rect = New-Object XemnasBgRect
+        [void][XemnasBg]::GetWindowRect($proc.MainWindowHandle, [ref]$rect)
+        $width = $rect.Right - $rect.Left
+        $height = $rect.Bottom - $rect.Top
+        $shot = New-Object System.Drawing.Bitmap($width, $height)
+        $g = [System.Drawing.Graphics]::FromImage($shot)
+        $hdc = $g.GetHdc()
+        $ok = [XemnasBg]::PrintWindow($proc.MainWindowHandle, $hdc, 2)
+        $g.ReleaseHdc($hdc)
+        $g.Dispose()
+        if (-not $ok) { throw "PrintWindow failed" }
+        if ($null -ne $bmp) { $bmp.Dispose() }
+        $bmp = $shot
+        if (Test-Capture $bmp $width $height) { break }
+        Start-Sleep -Milliseconds 400
+    }
+    if (-not (Test-Capture $bmp $width $height)) {
+        $bmp.Dispose()
+        throw "capture at $Size did not repaint: window buttons or status bar missing"
+    }
     $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
     Write-Host "SHOT $outPath (${width}x${height})"
