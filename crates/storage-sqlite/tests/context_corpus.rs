@@ -590,8 +590,10 @@ fn report_context_corpus() {
 const PRECISION_FLOOR: f64 = 0.94;
 const RECALL_FLOOR: f64 = 0.96;
 const CONTAMINATED_CASES_CEILING: usize = 0;
-/// Generous on purpose: this runs on a developer's machine beside other work.
-const BUILD_PACK_P95_CEILING_US: u128 = 20_000;
+/// Generous on purpose: this runs on a developer's machine beside other work,
+/// and the shared Windows runner measures ~22.5 ms p95 against a 300 ms hook
+/// budget, so 30 ms keeps the alarm without flaking on CI noise.
+const BUILD_PACK_P95_CEILING_US: u128 = 30_000;
 
 struct Measure {
     totals: Totals,
