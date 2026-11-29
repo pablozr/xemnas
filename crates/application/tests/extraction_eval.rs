@@ -1,7 +1,8 @@
 //! Offline gates of the extraction (E1) and the judge (E2).
 //!
-//! They read the gold set on the user's disk (`XEMNAS_EVAL_DIR` or
-//! `%LOCALAPPDATA%\xemnas\evals\e1`), never the provider. Without the gold set
+//! They read the gold set on the user's disk (`XEMNAS_EVALS_DIR`, with
+//! `XEMNAS_EVAL_DIR` as its older name, or `%LOCALAPPDATA%\xemnas\evals\e1`),
+//! never the provider. Without the gold set
 //! they print a skip line and pass, which is the CI case.
 //!
 //! Run with `cargo test --locked -p application --test extraction_eval
@@ -27,7 +28,9 @@ struct ItemRow {
 }
 
 fn gold_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XEMNAS_EVAL_DIR") {
+    if let Some(dir) =
+        std::env::var_os("XEMNAS_EVALS_DIR").or_else(|| std::env::var_os("XEMNAS_EVAL_DIR"))
+    {
         return PathBuf::from(dir);
     }
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
