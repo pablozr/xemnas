@@ -24,6 +24,7 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro only, no runtime code; upstream replacement not yet adopted by dependents." },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser/rustybuzz: font shaping inside GPUI, no memory-safety advisory; tracked for upstream skrifa migration." },
     { id = "RUSTSEC-2026-0206", reason = "transitive GPUI dependency; unmaintained note only, no vulnerability." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained note only, no vulnerability; used by GPUI and the app. Migrating to jiff/time is a separate change, not a dependency bump." },
 ]
 
 [licenses]
