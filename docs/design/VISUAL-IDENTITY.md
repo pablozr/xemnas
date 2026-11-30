@@ -270,6 +270,8 @@ onde as duas divergirem, vale este arquivo, junto com `ui/tokens.rs`.
   por página. À direita das abas, o modo salvo ("Ativo · até 300 tokens") com
   ponto de estado; ele trunca antes das abas e o tooltip de Ajustes repete o
   texto.
+- Sem rio nem outra cena de fundo: a tela Contexto fica com o fundo liso
+  (decisão do usuário, 28/11/2026).
 - **Visão geral** sem cartões: linha de estado (ponto de 8 px na cor do
   modo: verde Ativo, azul Medindo, cinza Desligado; frase do que acontece;
   "Mudar modo" ou "Ativar" secundário); "Como chega ao agente" em três
