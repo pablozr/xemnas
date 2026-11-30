@@ -57,13 +57,17 @@ impl<T> DecisionsStores for T where
 
 /// Decisions loaded per page of the index.
 const PAGE: usize = 50;
+/// Room one index row takes, and a month heading, in the estimate the garden
+/// uses to know what the list leaves.
+const ROW_HEIGHT: f32 = 84.0;
+const MONTH_HEIGHT: f32 = 40.0;
 /// Rows the garden of the index needs to hold every lantern whole, and the
 /// height of the reference (35 rows).
 const GARDEN_MIN_ROWS: f32 = 20.0;
 const GARDEN_ROWS: f32 = 35.0;
-/// What the window spends above the garden: the bars, the index header and
-/// footer, and about four list rows.
-const GARDEN_RESERVED: f32 = 660.0;
+/// What the window spends around the list besides the garden: the window bars,
+/// the status bar, and the index header and summary footer.
+const INDEX_CHROME: f32 = 324.0;
 
 struct Backend<S> {
     decisions: Decisions<S>,
@@ -94,6 +98,33 @@ enum IndexItem {
     More,
     Skeleton,
     Empty,
+}
+
+/// Height the index rows and month headings need, so the list keeps its room
+/// before the garden gets any (`spec-lote2.md` §3.2).
+fn index_estimate(items: &[IndexItem]) -> f32 {
+    items
+        .iter()
+        .map(|item| match item {
+            IndexItem::Month(_) => MONTH_HEIGHT,
+            _ => ROW_HEIGHT,
+        })
+        .sum()
+}
+
+/// Rows of the garden that fit once the list keeps what its rows need: the
+/// list has priority and the art is whole or absent (`spec-lote2.md` §3.2).
+fn garden_rows_for(viewport: f32, list_need: f32) -> f32 {
+    let room = viewport - INDEX_CHROME - list_need;
+    (room / crate::ui::scene::CELL_HEIGHT)
+        .floor()
+        .clamp(0.0, GARDEN_ROWS)
+}
+
+/// Whether the garden appears: it needs [`GARDEN_MIN_ROWS`] whole rows below
+/// the room the list keeps.
+fn garden_shown(viewport: f32, list_need: f32) -> bool {
+    garden_rows_for(viewport, list_need) >= GARDEN_MIN_ROWS
 }
 struct IndexEntry {
     id: String,
@@ -1128,6 +1159,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
         if self.loaded && count == 0 {
             items.push(IndexItem::Empty);
         }
+        let list_need = index_estimate(&items);
         if items != self.index_items {
             let old = self.index_items.len();
             self.index_list.splice(0..old, items.len());
@@ -1138,14 +1170,11 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
             cx.processor(|this, ix: usize, _, cx| this.index_item(ix, cx)),
         )
         .size_full();
-        // The garden takes the foot of the index: it grows from the 20 rows
-        // that hold every lantern up to the 35 of the reference, and goes
-        // away when the window cannot spare them (`spec-lote2.md` §3.2).
-        let garden_rows = ((viewport - GARDEN_RESERVED) / crate::ui::scene::CELL_HEIGHT)
-            .floor()
-            .clamp(0.0, GARDEN_ROWS);
-        // The compact index (248 px) is narrower than the garden's 29 columns.
-        let garden = if garden_rows >= GARDEN_MIN_ROWS && !compact && !self.rows.is_empty() {
+        // The list keeps the room its rows need; the garden gets only what is
+        // left, and goes away when that is not a whole garden: the list has
+        // priority and the art is never cut (`spec-lote2.md` §3.2).
+        let garden_rows = garden_rows_for(viewport, list_need);
+        let garden = if garden_shown(viewport, list_need) && !compact && !self.rows.is_empty() {
             self.garden()
         } else {
             None
@@ -1204,6 +1233,7 @@ impl<S: DecisionsStores + Send + 'static> DecisionsScreen<S> {
                     .relative()
                     .flex_1()
                     .min_h(px(0.0))
+                    .when(garden.is_some(), |list| list.max_h(px(list_need)))
                     .child(rows)
                     .child(scroll_thumb(&t, &self.index_list, &self.index_scroll)),
             )
@@ -2640,5 +2670,64 @@ fn relation_notice(kind: RelationKind) -> &'static str {
         RelationKind::Supersedes => text::notice_superseded(),
         RelationKind::DependsOn => text::notice_depends(),
         RelationKind::ConflictsWith => text::notice_conflict(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        garden_rows_for, garden_shown, index_estimate, IndexItem, GARDEN_MIN_ROWS, GARDEN_ROWS,
+        MONTH_HEIGHT, ROW_HEIGHT,
+    };
+
+    /// A short index: one month heading and three rows.
+    fn short_list() -> Vec<IndexItem> {
+        vec![
+            IndexItem::Month(0),
+            IndexItem::Row(0),
+            IndexItem::Row(1),
+            IndexItem::Row(2),
+        ]
+    }
+
+    #[test]
+    fn the_estimate_counts_rows_and_month_headings() {
+        assert_eq!(
+            index_estimate(&short_list()),
+            3.0 * ROW_HEIGHT + MONTH_HEIGHT
+        );
+        assert_eq!(
+            index_estimate(&[IndexItem::Month(0), IndexItem::Month(1)]),
+            2.0 * MONTH_HEIGHT
+        );
+    }
+
+    #[test]
+    fn a_short_list_keeps_a_whole_garden() {
+        let need = index_estimate(&short_list());
+        assert!(garden_shown(900.0, need));
+        assert_eq!(garden_rows_for(900.0, need), 25.0);
+        assert_eq!(garden_rows_for(2560.0, need), GARDEN_ROWS);
+    }
+
+    #[test]
+    fn a_list_that_does_not_fit_with_it_hides_the_garden() {
+        // The five demo rows and the two month headings of the reference list
+        // need more room than 1440x900 leaves under a whole garden.
+        let need = 5.0 * ROW_HEIGHT + 2.0 * MONTH_HEIGHT;
+        assert_eq!(garden_rows_for(900.0, need), 6.0);
+        assert!(!garden_shown(900.0, need));
+        // And a list of a full page leaves no room even on a large window.
+        let long = 50.0 * ROW_HEIGHT + 12.0 * MONTH_HEIGHT;
+        assert!(!garden_shown(1080.0, long));
+        assert!(!garden_shown(2160.0, long));
+    }
+
+    #[test]
+    fn below_the_minimum_rows_the_garden_is_absent() {
+        let need = index_estimate(&short_list());
+        assert!(garden_rows_for(760.0, need) < GARDEN_MIN_ROWS);
+        assert!(!garden_shown(760.0, need));
+        assert!(!garden_shown(800.0, need));
     }
 }
